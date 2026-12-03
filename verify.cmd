@@ -43,24 +43,25 @@ if not "%GO_BIN%"=="" (
     )
 )
 
-if "%HAS_GO%"=="1" (
-    echo 正在运行单元测试套件...
-    "%GO_CMD%" test -mod=vendor -v ./...
-    if errorlevel 1 (
-        echo [FAIL] 单元测试执行失败
-        exit /b 1
-    )
-    echo 正在验证主程序构建编译...
-    "%GO_CMD%" build -mod=vendor -o "%TEMP%\agate_verify_test.exe" main.go
-    if errorlevel 1 (
-        echo [FAIL] 主程序编译失败
-        exit /b 1
-    )
-    if exist "%TEMP%\agate_verify_test.exe" del /f /q "%TEMP%\agate_verify_test.exe"
-) else (
-    echo [SKIP:NO_TOOLCHAIN] 未检测到 Go 编译器，跳过单元测试与主程序构建校验，静态结构完整
-    exit /b 3
+if not "%HAS_GO%"=="1" goto :no_toolchain
+
+echo 正在运行单元测试套件...
+"%GO_CMD%" test -mod=vendor -v ./...
+if errorlevel 1 (
+    echo [FAIL] 单元测试执行失败
+    exit /b 1
 )
+echo 正在验证主程序构建编译...
+"%GO_CMD%" build -mod=vendor -o "%TEMP%\agate_verify_test.exe" main.go
+if errorlevel 1 (
+    echo [FAIL] 主程序编译失败
+    exit /b 1
+)
+if exist "%TEMP%\agate_verify_test.exe" del /f /q "%TEMP%\agate_verify_test.exe"
 
 echo [PASS] 本地交付物校验通过，结构完备
 exit /b 0
+
+:no_toolchain
+echo [SKIP:NO_TOOLCHAIN] 未检测到 Go 编译器，跳过单元测试与主程序构建校验，静态结构完整
+exit /b 3

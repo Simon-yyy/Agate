@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstallAndUninstallHooks(t *testing.T) {
+	isolateGlobalGitConfig(t)
 	tempDir, err := os.MkdirTemp("", "agate-hook-test-*")
 	if err != nil {
 		t.Fatalf("创建临时目录失败: %v", err)
@@ -92,6 +93,7 @@ func TestInstallAndUninstallHooks(t *testing.T) {
 }
 
 func TestUninstallPreservesCustomUserHooks(t *testing.T) {
+	isolateGlobalGitConfig(t)
 	tempDir, err := os.MkdirTemp("", "agate-hook-preserve-*")
 	if err != nil {
 		t.Fatalf("创建临时目录失败: %v", err)
@@ -145,6 +147,7 @@ func TestUninstallPreservesCustomUserHooks(t *testing.T) {
 }
 
 func TestGetHookStatus(t *testing.T) {
+	isolateGlobalGitConfig(t)
 	tempDir, err := os.MkdirTemp("", "agate-hook-status-*")
 	if err != nil {
 		t.Fatalf("创建临时目录失败: %v", err)
@@ -200,6 +203,7 @@ func TestGetHookStatus(t *testing.T) {
 }
 
 func TestGetStagedFiles(t *testing.T) {
+	isolateGlobalGitConfig(t)
 	tempDir, err := os.MkdirTemp("", "agate-staged-test-*")
 	if err != nil {
 		t.Fatalf("创建临时目录失败: %v", err)
@@ -280,6 +284,7 @@ func TestGetStagedFiles(t *testing.T) {
 }
 
 func TestPrePushHookAuthorization(t *testing.T) {
+	isolateGlobalGitConfig(t)
 	bashPath, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("当前环境未安装 Bash，跳过 Hook shell 集成测试")

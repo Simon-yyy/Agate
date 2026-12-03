@@ -8,8 +8,36 @@ import (
 	"testing"
 )
 
+func isolateGlobalGitConfig(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_PREFIX",
+		"GIT_SUPER_PREFIX",
+	} {
+		if prev, ok := os.LookupEnv(key); ok {
+			k := key
+			v := prev
+			t.Cleanup(func() { _ = os.Setenv(k, v) })
+			_ = os.Unsetenv(key)
+		}
+	}
+	emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(emptyCfg, []byte("[safe]\n\tdirectory = *\n"), 0644); err != nil {
+		t.Fatalf("创建隔离 Git 配置失败: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+}
+
 func setupIsolatedGitRepo(t *testing.T) string {
 	t.Helper()
+	isolateGlobalGitConfig(t)
 	dir, err := os.MkdirTemp("", "agate-git-fix-*")
 	if err != nil {
 		t.Fatal(err)
@@ -293,18 +321,30 @@ func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
 	defer os.Chdir(origWd)
 
 	// 提交 c1（含脏标记，随后在 c2 清理，使 HEAD 看似干净而中间历史 c1 脏）
-	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("debugger;\n"), 0644)
-	_ = exec.Command("git", "add", "app.js").Run()
-	_ = exec.Command("git", "commit", "-m", "c1-dirty").Run()
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("debugger;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "add", "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("git add c1 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "commit", "-m", "c1-dirty").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c1 失败: %v (%s)", err, out)
+	}
 	c1Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	c1 := strings.TrimSpace(string(c1Out))
 
-	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("const clean = 1;\n"), 0644)
-	_ = exec.Command("git", "add", "app.js").Run()
-	_ = exec.Command("git", "commit", "-m", "c2-clean").Run()
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("const clean = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "add", "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("git add c2 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "commit", "-m", "c2-clean").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c2 失败: %v (%s)", err, out)
+	}
 	c2Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -323,7 +363,7 @@ func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
 	defer os.RemoveAll(binDir)
 	logFile := filepath.Join(binDir, "calls.log")
 	fakeAgate := filepath.Join(binDir, "agate")
-	fakeScript := "#!/usr/bin/env bash\necho \"$*\" >> \"" + filepath.ToSlash(logFile) + "\"\nif [ \"$2\" = \"" + c1 + "\" ]; then\n  exit 1\nfi\nexit 0\n"
+	fakeScript := "#!/usr/bin/env bash\necho \"$*\" >> \"" + filepath.ToSlash(logFile) + "\"\nif [ \"$1\" = \"verify\" ] && [ \"$2\" = \"--commit\" ] && [ \"$3\" = \"" + c1 + "\" ]; then\n  exit 1\nfi\nexit 0\n"
 	if err := os.WriteFile(fakeAgate, []byte(fakeScript), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +376,7 @@ func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
 				env = append(env, e)
 			}
 		}
-		env = append(env, "PATH="+filepath.ToSlash(binDir)+":"+os.Getenv("PATH"))
+		env = append(env, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		env = append(env, "ALLOW_AUTOMATED_PUSH=1")
 		return env
 	}

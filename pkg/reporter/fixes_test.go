@@ -10,8 +10,36 @@ import (
 	"agate/pkg/guard"
 )
 
+func isolateGlobalGitConfig(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_PREFIX",
+		"GIT_SUPER_PREFIX",
+	} {
+		if prev, ok := os.LookupEnv(key); ok {
+			k := key
+			v := prev
+			t.Cleanup(func() { _ = os.Setenv(k, v) })
+			_ = os.Unsetenv(key)
+		}
+	}
+	emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(emptyCfg, []byte("[safe]\n\tdirectory = *\n"), 0644); err != nil {
+		t.Fatalf("创建隔离全局 gitconfig 失败: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+}
+
 func initReporterTestGitRepo(t *testing.T) string {
 	t.Helper()
+	isolateGlobalGitConfig(t)
 	dir, err := os.MkdirTemp("", "agate-reporter-git-*")
 	if err != nil {
 		t.Fatalf("创建临时目录失败: %v", err)

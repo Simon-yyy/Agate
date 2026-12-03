@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,8 +15,36 @@ import (
 	"agate/pkg/relay"
 )
 
+func isolateGlobalGitConfig(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_PREFIX",
+		"GIT_SUPER_PREFIX",
+	} {
+		if prev, ok := os.LookupEnv(key); ok {
+			k := key
+			v := prev
+			t.Cleanup(func() { _ = os.Setenv(k, v) })
+			_ = os.Unsetenv(key)
+		}
+	}
+	emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(emptyCfg, []byte("[safe]\n\tdirectory = *\n"), 0644); err != nil {
+		t.Fatalf("创建隔离 Git 配置失败: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+}
+
 func initFixesGitRepo(t *testing.T) (string, func()) {
 	t.Helper()
+	isolateGlobalGitConfig(t)
 	dir, err := os.MkdirTemp("", "agate-cmd-fixes-*")
 	if err != nil {
 		t.Fatalf("创建临时仓库失败: %v", err)
@@ -585,5 +614,44 @@ func TestVerifyStreakLockCrossProcessContention(t *testing.T) {
 	gotStreak, err := verifyFailureStreakE(dir)
 	if err != nil || gotStreak != procs*rounds {
 		t.Fatalf("跨进程高频并发写入 .verify_streak 期望 %d，实际 got=%d err=%v", procs*rounds, gotStreak, err)
+	}
+}
+
+func TestVerifyCmdPropagatesFailureExitCode(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("仅在 Windows 下验证 verify.cmd 退出码传播")
+	}
+	rawVerify, err := os.ReadFile(filepath.Join("..", "verify.cmd"))
+	if err != nil {
+		t.Fatalf("读取根目录 verify.cmd 失败: %v", err)
+	}
+	tmpDir := t.TempDir()
+	files := map[string]string{
+		"verify.cmd":          string(rawVerify),
+		"main.go":             "package main\nfunc main() {}\n",
+		"go.mod":              "module dummyverify\n\ngo 1.21\n",
+		"vendor/modules.txt":  "# vendor\n",
+		"MAP.md":              "# MAP\n",
+		"contexts/context.md": "# CONTEXT\n",
+		"fail_test.go":        "package main\nimport \"testing\"\nfunc TestBoom(t *testing.T) { t.Fatal(\"boom\") }\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(tmpDir, filepath.FromSlash(rel))
+		if mkErr := os.MkdirAll(filepath.Dir(full), 0755); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if wErr := os.WriteFile(full, []byte(content), 0644); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+
+	c := exec.Command("cmd.exe", "/c", "verify.cmd")
+	c.Dir = tmpDir
+	out, runErr := c.CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("verify.cmd 单测失败时必须返回非 0 退出码，实际成功退出，输出:\n%s", out)
+	}
+	if !strings.Contains(string(out), "[FAIL] 单元测试执行失败") {
+		t.Fatalf("verify.cmd 应输出失败标识，实际输出:\n%s", out)
 	}
 }
