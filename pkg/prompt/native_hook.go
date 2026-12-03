@@ -39,6 +39,7 @@ type NativeEvent struct {
 	Targets      []string        `json:"targets"`
 	Command      string          `json:"command"`
 	Text         string          `json:"text"`
+	ParseError   string          `json:"parse_error,omitempty"`
 	TrustedUser  bool            `json:"trusted_user"`
 	Success      bool            `json:"success"`
 }

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,18 +21,34 @@ import (
 	"agate/pkg/reporter"
 )
 
+// RelayBaseline 记录锁外耗时自检前采集的任务看板与租约锁基线，防止验证期间状态漂移被当作新基线提交
+type RelayBaseline struct {
+	TaskPath       string
+	TaskID         string
+	Status         TaskStatus
+	Revision       int64
+	EffectiveRole  string
+	LockGeneration uint64
+	LockOwner      string
+	LockSession    string
+}
+
 // HandoverOptions 交接参数选项
 type HandoverOptions struct {
-	RootDir      string
-	CurrentAgent string
-	NextAgent    string
-	CurrentRole  string
-	NextRole     string
-	Note         string
-	SkipVerify   bool
-	Force        bool
-	TestPassed   bool
-	TestOutput   string
+	RootDir         string
+	CurrentAgent    string
+	NextAgent       string
+	CurrentRole     string
+	NextRole        string
+	Note            string
+	SkipVerify      bool
+	Force           bool
+	TestPassed      bool
+	TestExecuted    bool
+	TestSkipped     bool
+	TestOutput      string
+	PreVerifyDigest string
+	Baseline        *RelayBaseline
 }
 
 // ResumeResult 接棒唤醒结果
@@ -51,28 +68,151 @@ type TaskStatusResult struct {
 	RecentTimeline []string
 }
 
-func ensureLockOwner(root, agent string, force bool) error {
-	lock, err := ReadLock(root)
+// relaySnapshot 记录锁外耗时检查前的任务与租约状态基线，供提交前事务复核
+type relaySnapshot struct {
+	RootDir        string
+	TaskPath       string
+	TaskId         string
+	Status         TaskStatus
+	Revision       int64
+	EffectiveRole  string
+	LockGeneration uint64
+	LockOwner      string
+	LockSession    string
+}
+
+type fileBackup struct {
+	path    string
+	existed bool
+	data    []byte
+}
+
+func captureFileBackups(paths ...string) []fileBackup {
+	backups := make([]fileBackup, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err == nil {
+			backups = append(backups, fileBackup{path: p, existed: true, data: data})
+		} else {
+			backups = append(backups, fileBackup{path: p, existed: false})
+		}
+	}
+	return backups
+}
+
+func restoreFileBackups(backups []fileBackup) {
+	for _, b := range backups {
+		if b.existed {
+			_ = harness.WriteFileAtomic(b.path, b.data, 0644)
+		} else {
+			_ = os.Remove(b.path)
+		}
+	}
+}
+
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
 	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func validateRelayTransition(action string, from TaskStatus, force bool) error {
+	switch action {
+	case "claim":
+		if from == StatusDone {
+			return fmt.Errorf("任务已处于 DONE 终态，禁止重新认领")
+		}
+		return nil
+	case "resume":
+		if from == StatusDone {
+			return fmt.Errorf("任务已处于 DONE 终态，禁止接棒恢复")
+		}
+		if !force && from != StatusHandoverReady && from != StatusBlocked {
+			return fmt.Errorf("任务当前状态为 [%s]，仅允许从 HANDOVER_READY 或 BLOCKED 状态接棒恢复（其余非交接状态请使用 claim 或 --force）", from)
+		}
+		return nil
+	case "handover":
+		if from == StatusDone {
+			return fmt.Errorf("任务已处于 DONE 终态，禁止再次交接")
+		}
+		if !force && from != StatusClaimed && from != StatusInProgress && from != StatusBlocked {
+			return fmt.Errorf("任务当前状态为 [%s]，不允许流转至 HANDOVER_READY（需先认领或恢复为施工状态）", from)
+		}
+		return nil
+	case "done":
+		if from == StatusDone {
+			return fmt.Errorf("任务已处于 DONE 终态，禁止重复归档交付")
+		}
+		if !force && from != StatusClaimed && from != StatusInProgress && from != StatusBlocked && from != StatusHandoverReady {
+			return fmt.Errorf("任务当前状态为 [%s]，不允许直接归档为 DONE（需先认领任务）", from)
+		}
+		return nil
+	default:
+		return fmt.Errorf("未知的任务状态迁移操作: %s", action)
+	}
+}
+
+func validateLockAndRole(manifest *TaskManifest, lock *TaskLock, agent, requestedRole string, force bool) (string, error) {
 	if lock == nil {
-		return fmt.Errorf("当前任务未被认领，禁止执行状态流转")
+		return "", fmt.Errorf("当前任务未被认领，禁止执行状态流转")
 	}
-	if !force && !lock.IsExpired() {
+	if !force {
+		if lock.TaskId != "" && manifest.TaskId != "" && lock.TaskId != manifest.TaskId {
+			return "", fmt.Errorf("任务锁关联的任务 ID [%s] 与当前看板 [%s] 不一致，拒绝状态流转", lock.TaskId, manifest.TaskId)
+		}
 		if lock.OwnerAgent != agent {
-			return fmt.Errorf("无权操作由 [%s] 持有的任务锁 (请使用 --force 强制操作)", lock.OwnerAgent)
+			if lock.IsExpired() {
+				return "", fmt.Errorf("任务租约已过期且原持有人为 [%s]，非原持有人 [%s] 不能直接流转状态（请先认领或使用 --force）", lock.OwnerAgent, agent)
+			}
+			return "", fmt.Errorf("无权操作由 [%s] 持有的任务锁 (请使用 --force 强制操作)", lock.OwnerAgent)
 		}
 		currentSessionId := DetectCurrentSessionId()
 		if lock.SessionId != "" && currentSessionId != "" && lock.SessionId != currentSessionId {
-			return fmt.Errorf("任务当前正被同一工具 [%s] 的另一会话 (%s) 锁定施工，请等待其交接或使用 --force",
+			return "", fmt.Errorf("任务当前正被同一工具 [%s] 的另一会话 (%s) 锁定施工，请等待其交接或使用 --force",
 				lock.OwnerAgent, lock.SessionId)
 		}
 	}
-	return nil
+
+	boundRole := strings.ToLower(strings.TrimSpace(lock.Role))
+	if boundRole == "" || boundRole == "none" || boundRole == "any" {
+		boardRole := strings.ToLower(strings.TrimSpace(manifest.CurrentRole))
+		if boardRole != "" && boardRole != "none" && boardRole != "any" {
+			boundRole = boardRole
+		}
+	}
+
+	reqRole := strings.ToLower(strings.TrimSpace(requestedRole))
+	if reqRole != "" && reqRole != "none" && reqRole != "any" &&
+		boundRole != "" && boundRole != "none" && boundRole != "any" &&
+		reqRole != boundRole && !force {
+		return "", fmt.Errorf("当前任务锁与看板已绑定角色 [%s]，拒绝通过参数越权冒用角色 [%s] (如需覆盖请使用 --force)", boundRole, reqRole)
+	}
+
+	effectiveRole := boundRole
+	if effectiveRole == "" && reqRole != "" {
+		effectiveRole = reqRole
+	}
+	return effectiveRole, nil
 }
 
-// ComputeWorkspaceDigest 计算当前工作区源码快照摘要，用于校验交接物证是否过期
+func resolveRelayRoot(rootDir string) string {
+	root := rootDir
+	if root == "" {
+		root = "."
+	}
+	if repoRoot, err := git.GetRepoRoot(root); err == nil && repoRoot != "" {
+		root = repoRoot
+	}
+	return root
+}
+
+// ComputeWorkspaceDigest 计算当前工作区源码快照摘要（含 vendor 目录以绑定实际测试构建输入）
 func ComputeWorkspaceDigest(root string) string {
 	if root == "" {
 		root = "."
@@ -94,7 +234,7 @@ func ComputeWorkspaceDigest(root string) string {
 		slashRel := filepath.ToSlash(rel)
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", ".ai-memory", "node_modules", "vendor":
+			case ".git", ".ai-memory", "node_modules":
 				return filepath.SkipDir
 			}
 			return nil
@@ -145,11 +285,7 @@ func detectCurrentAgentWithInspector(rootDir string, inspector agentinfo.Process
 		profiles = nil
 	}
 
-	// 1. 环境变量与活动终端优先探测（含自定义工具档案的 env_keys / term_programs）
 	ctx := agentinfo.InspectContextFull(os.Getenv, termProgram, gitIpc, profiles, inspector, time.Now())
-	// R2-F02 闭环：任务调用者与装配目标严格解耦。
-	// 仅依据现场确凿的执行者（Runner）作为任务调用者，严禁将宿主编辑器（Editor）无条件升级为任务执行者。
-	// 若无确凿 Runner 强指纹，严格返回空字符串，要求人类显式传入 --agent <name>。
 	if ctx.RunnerStatus == agentinfo.StatusAmbiguous {
 		return ""
 	}
@@ -229,15 +365,22 @@ func claimTaskWithStatus(rootDir string, agent string, role string, force bool, 
 		return nil, nil, fmt.Errorf("无法确定任务执行者身份 (agent 为空)，拒绝认领或流转任务状态")
 	}
 	agent = cleanAgent
+	root := resolveRelayRoot(rootDir)
 
-	root := rootDir
-	if root == "" {
-		root = "."
+	releaseGuard, err := acquireLockTransitionGuard(root)
+	if err != nil {
+		return nil, nil, err
 	}
-	if repoRoot, err := git.GetRepoRoot(root); err == nil && repoRoot != "" {
-		root = repoRoot
-	}
+	defer releaseGuard()
+
+	return claimTaskLocked(root, agent, role, force, targetStatus)
+}
+
+func claimTaskLocked(root, agent, role string, force bool, targetStatus TaskStatus) (*TaskManifest, *TaskLock, error) {
 	taskPath := filepath.Join(root, "TASK.md")
+	lockPath := GetLockPath(root)
+	cardPath := GetActiveRoleCardPath(root)
+	backups := captureFileBackups(taskPath, lockPath, cardPath)
 
 	// 确保 TASK.md 存在
 	if _, err := os.Stat(taskPath); os.IsNotExist(err) {
@@ -250,15 +393,18 @@ func claimTaskWithStatus(rootDir string, agent string, role string, force bool, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if manifest.Status == StatusDone {
-		return nil, nil, fmt.Errorf("任务 [%s] 已处于 DONE 终态，禁止重新认领", manifest.TaskId)
+	action := "claim"
+	if targetStatus == StatusInProgress {
+		action = "resume"
+	}
+	if err := validateRelayTransition(action, manifest.Status, force); err != nil {
+		return nil, nil, err
 	}
 
-	// 若当前处于 HANDOVER_READY 状态，接棒者可以正常接单（强制放行抢锁）
 	allowSteal := force || manifest.Status == StatusHandoverReady
-
-	lock, err := AcquireLockWithRole(root, manifest.TaskId, agent, role, DefaultLeaseDuration, allowSteal)
+	lock, err := acquireLockLocked(root, manifest.TaskId, agent, role, DefaultLeaseDuration, allowSteal)
 	if err != nil {
+		restoreFileBackups(backups)
 		return nil, nil, err
 	}
 
@@ -272,34 +418,217 @@ func claimTaskWithStatus(rootDir string, agent string, role string, force bool, 
 	if manifest.NextRole == "" {
 		manifest.NextRole = "any"
 	}
+	manifest.Revision++
+
 	if err := SaveTaskBoard(taskPath, manifest); err != nil {
+		restoreFileBackups(backups)
 		return nil, nil, err
 	}
 
 	if err := writeActiveRoleCard(root, agent, manifest.CurrentRole, manifest.TaskId); err != nil {
+		restoreFileBackups(backups)
 		return nil, nil, err
 	}
 
 	return manifest, lock, nil
 }
 
-// HandoverTask 执行安全自检、编译物证、流转至 HANDOVER_READY 并释放锁
-func HandoverTask(opts HandoverOptions) (*TaskManifest, string, error) {
-	root := opts.RootDir
-	if root == "" {
-		root = "."
+func parseEvidenceMetaFromHTML(htmlContent string) map[string]string {
+	meta := make(map[string]string)
+	marker := `<meta name="agate-evidence" content="`
+	idx := strings.Index(htmlContent, marker)
+	if idx < 0 {
+		return meta
 	}
-	repoRoot, err := git.GetRepoRoot(root)
-	if err == nil && repoRoot != "" {
-		root = repoRoot
+	rest := htmlContent[idx+len(marker):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx < 0 {
+		return meta
+	}
+	raw := rest[:endIdx]
+	for _, part := range strings.Split(raw, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+		if k != "" {
+			meta[k] = v
+		}
+	}
+	return meta
+}
+
+func verifyOpsReusableReceipt(root string, manifest *TaskManifest) error {
+	if manifest == nil || manifest.ReceiptHTML == "" || manifest.ReceiptHTML == "none" {
+		return fmt.Errorf("运维角色 [ops] 在跳过验证时缺少前序审查物证，禁止交付")
+	}
+	if strings.TrimSpace(manifest.ReceiptDigest) == "" {
+		return fmt.Errorf("运维角色 [ops] 在跳过验证时前序审查物证缺少 receipt_digest 校验摘要，禁止复用")
+	}
+	receiptFull := filepath.Join(root, filepath.FromSlash(manifest.ReceiptHTML))
+	htmlBytes, readErr := os.ReadFile(receiptFull)
+	if readErr != nil {
+		return fmt.Errorf("运维角色 [ops] 前序审查物证缺失或不可读 [%s]: %w", manifest.ReceiptHTML, readErr)
+	}
+	sum := sha256.Sum256(htmlBytes)
+	actualDigest := hex.EncodeToString(sum[:])
+	if manifest.ReceiptDigest != actualDigest {
+		return fmt.Errorf("运维角色 [ops] 前序审查物证校验值不匹配，可能已被篡改或替换")
+	}
+
+	ev := parseEvidenceMetaFromHTML(string(htmlBytes))
+	if len(ev) == 0 {
+		return fmt.Errorf("运维角色 [ops] 前序审查物证缺少结构化元数据签名，禁止复用")
+	}
+	if manifest.TaskId != "" && ev["task"] != manifest.TaskId {
+		return fmt.Errorf("运维角色 [ops] 前序物证绑定任务 ID (%s) 与当前任务 (%s) 不一致", ev["task"], manifest.TaskId)
+	}
+	evRole := strings.ToLower(strings.TrimSpace(ev["role"]))
+	if evRole == "" || evRole == "none" || evRole == "any" {
+		return fmt.Errorf("运维角色 [ops] 前序物证未绑定有效前序角色 (role=%q)，禁止跳过复验复用", ev["role"])
+	}
+	if ev["static"] != reporter.CheckPassed {
+		return fmt.Errorf("运维角色 [ops] 前序物证静态检查未通过 (static=%q)，禁止跳过复验", ev["static"])
+	}
+	if ev["dynamic"] != reporter.CheckPassed {
+		return fmt.Errorf("运维角色 [ops] 前序物证动态测试未实际通过 (dynamic=%q)，禁止跳过复验", ev["dynamic"])
+	}
+	if ev["verify_mode"] == "skipped" || ev["verify_mode"] == "static_only" {
+		return fmt.Errorf("运维角色 [ops] 前序物证验证模式为 %q，未包含完整动态测试通过物证，禁止复用", ev["verify_mode"])
+	}
+
+	curDigest := ComputeWorkspaceDigest(root)
+	if manifest.SnapshotDigest == "" || manifest.SnapshotDigest == "none" || curDigest != manifest.SnapshotDigest || ev["snapshot"] != manifest.SnapshotDigest {
+		return fmt.Errorf("运维角色 [ops] 检测到代码快照已过期或与前序物证绑定不一致，跳过验证时禁止直接交付")
+	}
+	return nil
+}
+
+func preflightRelayCheck(action string, opts HandoverOptions) (relaySnapshot, *TaskManifest, error) {
+	root := resolveRelayRoot(opts.RootDir)
+
+	if _, err := NormalizeRole(opts.CurrentRole); err != nil {
+		return relaySnapshot{}, nil, err
+	}
+	if action == "handover" {
+		if _, err := NormalizeRole(opts.NextRole); err != nil {
+			return relaySnapshot{}, nil, err
+		}
+	}
+
+	currentAgent := strings.TrimSpace(opts.CurrentAgent)
+	if currentAgent == "" {
+		currentAgent = strings.TrimSpace(DetectCurrentAgent(root))
+	}
+	if currentAgent == "" {
+		return relaySnapshot{}, nil, fmt.Errorf("无法确定任务执行者身份 (currentAgent 为空)，拒绝流转任务")
 	}
 
 	taskPath := filepath.Join(root, "TASK.md")
 	manifest, err := LoadTaskBoard(taskPath)
 	if err != nil {
-		return nil, "", err
+		return relaySnapshot{}, nil, err
+	}
+	if err := validateRelayTransition(action, manifest.Status, opts.Force); err != nil {
+		return relaySnapshot{}, nil, err
 	}
 
+	lock, err := ReadLock(root)
+	if err != nil {
+		return relaySnapshot{}, nil, err
+	}
+	effectiveRole, err := validateLockAndRole(manifest, lock, currentAgent, opts.CurrentRole, opts.Force)
+	if err != nil {
+		return relaySnapshot{}, nil, err
+	}
+
+	if action == "done" && effectiveRole == RoleOps && opts.SkipVerify {
+		if err := verifyOpsReusableReceipt(root, manifest); err != nil {
+			return relaySnapshot{}, nil, err
+		}
+	}
+
+	snap := relaySnapshot{
+		RootDir:        root,
+		TaskPath:       taskPath,
+		TaskId:         manifest.TaskId,
+		Status:         manifest.Status,
+		Revision:       manifest.Revision,
+		EffectiveRole:  effectiveRole,
+		LockGeneration: lock.Generation,
+		LockOwner:      lock.OwnerAgent,
+		LockSession:    lock.SessionId,
+	}
+	return snap, manifest, nil
+}
+
+func snapshotToBaseline(snap relaySnapshot) *RelayBaseline {
+	return &RelayBaseline{
+		TaskPath:       snap.TaskPath,
+		TaskID:         snap.TaskId,
+		Status:         snap.Status,
+		Revision:       snap.Revision,
+		EffectiveRole:  snap.EffectiveRole,
+		LockGeneration: snap.LockGeneration,
+		LockOwner:      snap.LockOwner,
+		LockSession:    snap.LockSession,
+	}
+}
+
+func assertSnapshotMatchesBaseline(snap relaySnapshot, baseline *RelayBaseline) error {
+	if baseline == nil {
+		return nil
+	}
+	if snap.TaskId != baseline.TaskID || snap.Status != baseline.Status || snap.Revision != baseline.Revision {
+		return fmt.Errorf("并发冲突：任务看板在自检期间已被其他会话更新，取消本次操作")
+	}
+	if snap.LockGeneration != baseline.LockGeneration || snap.LockOwner != baseline.LockOwner || snap.LockSession != baseline.LockSession {
+		return fmt.Errorf("并发冲突：任务租约锁在自检期间已发生变更，取消本次操作")
+	}
+	return nil
+}
+
+// PreflightHandoverBaseline 在运行耗时动态自检前执行只读预检并锁定看板与租约基线快照。
+func PreflightHandoverBaseline(opts HandoverOptions) (*RelayBaseline, error) {
+	snap, _, err := preflightRelayCheck("handover", opts)
+	if err != nil {
+		return nil, err
+	}
+	return snapshotToBaseline(snap), nil
+}
+
+// PreflightDoneBaseline 在运行耗时终态自检前执行只读预检并锁定看板与租约基线快照。
+func PreflightDoneBaseline(opts HandoverOptions) (*RelayBaseline, error) {
+	snap, _, err := preflightRelayCheck("done", opts)
+	if err != nil {
+		return nil, err
+	}
+	return snapshotToBaseline(snap), nil
+}
+
+// PreflightHandover 在运行耗时动态自检与改变熔断状态之前执行只读预检。
+func PreflightHandover(opts HandoverOptions) error {
+	_, err := PreflightHandoverBaseline(opts)
+	return err
+}
+
+// PreflightDone 在运行耗时终态自检与改变熔断状态之前执行只读预检。
+func PreflightDone(opts HandoverOptions) error {
+	_, err := PreflightDoneBaseline(opts)
+	return err
+}
+
+func resolveRelayDynamicStatus(opts HandoverOptions) (executed bool, status, reason string) {
+	if opts.TestExecuted {
+		return true, reporter.CheckPassed, ""
+	}
+	return false, reporter.CheckSkipped, opts.TestOutput
+}
+
+// HandoverTask 执行安全自检、编译物证、并在同一事务锁边界下流转至 HANDOVER_READY 并释放锁
+func HandoverTask(opts HandoverOptions) (*TaskManifest, string, error) {
 	curRole, err := NormalizeRole(opts.CurrentRole)
 	if err != nil {
 		return nil, "", err
@@ -309,24 +638,41 @@ func HandoverTask(opts HandoverOptions) (*TaskManifest, string, error) {
 		return nil, "", err
 	}
 
+	snap, manifest, err := preflightRelayCheck("handover", opts)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := assertSnapshotMatchesBaseline(snap, opts.Baseline); err != nil {
+		return nil, "", err
+	}
+	root := snap.RootDir
 	currentAgent := strings.TrimSpace(opts.CurrentAgent)
 	if currentAgent == "" {
 		currentAgent = strings.TrimSpace(DetectCurrentAgent(root))
 	}
-	if currentAgent == "" {
-		return nil, "", fmt.Errorf("无法确定任务交接者身份 (currentAgent 为空)，拒绝交接任务")
-	}
-	if err := ensureLockOwner(root, currentAgent, opts.Force); err != nil {
-		return nil, "", err
+
+	preDigest := opts.PreVerifyDigest
+	if preDigest == "" {
+		preDigest = ComputeWorkspaceDigest(root)
 	}
 
-	// 1. 验证门禁拦截
+	// 1. 锁外执行耗时验证门禁拦截
 	var auditResult *guard.AuditResult
+	staticStatus := reporter.CheckSkipped
+	staticReason := "使用 --skip-verify 应急跳过静态审计"
+	dynamicStatus := reporter.CheckSkipped
+	dynamicReason := "使用 --skip-verify 应急跳过动态自检"
+	testExecuted := false
+	testPassed := false
+	testOutput := opts.TestOutput
+
 	if !opts.SkipVerify {
 		auditResult = guard.RunPreflightAudit(root)
 		if auditResult.HasErrors() {
 			return nil, "", fmt.Errorf("交接前门禁自检未通过，发现 %d 处阻断违规项，禁止交接！请先修复", len(auditResult.Violations))
 		}
+		staticStatus = reporter.CheckPassed
+		staticReason = ""
 		if !opts.TestPassed {
 			msg := opts.TestOutput
 			if msg == "" {
@@ -334,120 +680,205 @@ func HandoverTask(opts HandoverOptions) (*TaskManifest, string, error) {
 			}
 			return nil, "", fmt.Errorf("交接前动态测试未通过: %s，禁止交接！请先修复", msg)
 		}
+		testPassed = true
+		testExecuted, dynamicStatus, dynamicReason = resolveRelayDynamicStatus(opts)
+	} else {
+		auditResult = &guard.AuditResult{}
 	}
 
-	// 2. 编译自包含 HTML 审查报告
-	start := time.Now()
-	testPassed := true
-	testOutput := opts.TestOutput
-	if !opts.SkipVerify && !opts.TestPassed {
-		testPassed = false
-		if testOutput == "" {
-			testOutput = "(动态测试未通过，无标准输出)"
-		}
+	postDigest := ComputeWorkspaceDigest(root)
+	if !opts.SkipVerify && postDigest != preDigest {
+		return nil, "", fmt.Errorf("自检验证期间工作区文件发生变化，验证物证已失效，请重新执行交接")
 	}
-	outPath, _, rErr := reporter.BuildReport(reporter.ReportOptions{
-		RootDir:     root,
-		Duration:    time.Since(start).Round(time.Millisecond).String(),
-		AuditResult: auditResult,
-		TestPassed:  testPassed,
-		TestOutput:  testOutput,
+
+	verifyMode := "reverified"
+	if opts.SkipVerify {
+		verifyMode = "skipped"
+	} else if !testExecuted {
+		verifyMode = "static_only"
+	}
+
+	effectiveRole := snap.EffectiveRole
+	if effectiveRole == "" {
+		effectiveRole = curRole
+	}
+	if effectiveRole == "" {
+		effectiveRole = "none"
+	}
+
+	// 2. 锁外编译自包含 HTML 审查报告（绑定任务、角色、快照指纹与验证模式）
+	start := time.Now()
+	outPath, reportData, rErr := reporter.BuildReport(reporter.ReportOptions{
+		RootDir:        root,
+		SkipGuard:      opts.SkipVerify,
+		Duration:       time.Since(start).Round(time.Millisecond).String(),
+		AuditResult:    auditResult,
+		StaticStatus:   staticStatus,
+		StaticReason:   staticReason,
+		TestExecuted:   testExecuted,
+		TestPassed:     testPassed,
+		TestOutput:     testOutput,
+		DynamicStatus:  dynamicStatus,
+		DynamicReason:  dynamicReason,
+		TaskID:         manifest.TaskId,
+		RelayRole:      effectiveRole,
+		SnapshotDigest: postDigest,
+		VerifyMode:     verifyMode,
 	})
 	if rErr != nil {
 		return nil, "", fmt.Errorf("编译交接物证报告失败: %w", rErr)
 	}
+	committed := false
+	defer func() {
+		if !committed && outPath != "" {
+			_ = os.Remove(outPath)
+		}
+	}()
 
-	// 3. 更新 TASK.md 状态与接棒信息
-	manifest.Status = StatusHandoverReady
-	manifest.CurrentAgent = currentAgent
-	if opts.NextAgent != "" {
-		manifest.NextAgent = opts.NextAgent
-	} else {
-		manifest.NextAgent = "any"
+	// 3. 在事务锁下复核快照与租约代次并原子提交看板、角色卡和释放锁
+	releaseGuard, gErr := acquireLockTransitionGuard(root)
+	if gErr != nil {
+		return nil, "", gErr
 	}
-	if curRole != "" {
-		manifest.CurrentRole = curRole
-	} else if manifest.CurrentRole == "" {
-		manifest.CurrentRole = "none"
-	}
-	if nextRole != "" {
-		manifest.NextRole = nextRole
-	} else if manifest.NextRole == "" {
-		manifest.NextRole = "any"
-	}
-	relReportPath := outPath
-	if rel, err := filepath.Rel(root, outPath); err == nil && !strings.HasPrefix(rel, "..") {
-		relReportPath = rel
-	}
-	manifest.ReceiptHTML = relReportPath
-	manifest.SnapshotDigest = ComputeWorkspaceDigest(root)
-	manifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
+	defer releaseGuard()
 
-	if err := writeActiveRoleCard(root, currentAgent, manifest.CurrentRole, manifest.TaskId); err != nil {
-		return nil, "", err
-	}
-
-	if strings.TrimSpace(opts.Note) != "" {
-		appendNoteToBody(manifest, opts.Note)
-	}
-	appendHandoverTimeline(manifest, currentAgent, manifest.NextAgent, relReportPath, opts.Note)
-
-	if err := SaveTaskBoard(taskPath, manifest); err != nil {
-		return nil, "", fmt.Errorf("保存交接任务看板失败: %w", err)
-	}
-
-	// 4. 释放锁
-	if err := ReleaseLock(root, currentAgent, opts.Force); err != nil {
-		return nil, "", fmt.Errorf("交接状态已保存，但释放任务锁失败: %w", err)
-	}
-
-	return manifest, outPath, nil
-}
-
-// DoneTask 完成任务并流转至 DONE 终态，生成终态审查物证并释放互斥锁
-func DoneTask(opts HandoverOptions) (*TaskManifest, string, error) {
-	root := opts.RootDir
-	if root == "" {
-		root = "."
-	}
-	repoRoot, err := git.GetRepoRoot(root)
-	if err == nil && repoRoot != "" {
-		root = repoRoot
-	}
-
-	taskPath := filepath.Join(root, "TASK.md")
-	manifest, err := LoadTaskBoard(taskPath)
+	latestManifest, err := LoadTaskBoard(snap.TaskPath)
 	if err != nil {
 		return nil, "", err
 	}
+	latestLock, err := ReadLock(root)
+	if err != nil {
+		return nil, "", err
+	}
+	expected := snap
+	if opts.Baseline != nil {
+		expected.TaskId = opts.Baseline.TaskID
+		expected.Status = opts.Baseline.Status
+		expected.Revision = opts.Baseline.Revision
+		expected.LockGeneration = opts.Baseline.LockGeneration
+		expected.LockOwner = opts.Baseline.LockOwner
+		expected.LockSession = opts.Baseline.LockSession
+	}
+	if latestManifest.TaskId != expected.TaskId || latestManifest.Status != expected.Status || latestManifest.Revision != expected.Revision {
+		return nil, "", fmt.Errorf("并发冲突：任务看板在验证期间已被其他会话更新，取消本次交接提交")
+	}
+	if latestLock == nil || latestLock.Generation != expected.LockGeneration || latestLock.OwnerAgent != expected.LockOwner || latestLock.SessionId != expected.LockSession {
+		return nil, "", fmt.Errorf("并发冲突：任务租约锁在验证期间已发生变更，取消本次交接提交")
+	}
+	if _, err := validateLockAndRole(latestManifest, latestLock, currentAgent, opts.CurrentRole, opts.Force); err != nil {
+		return nil, "", err
+	}
+	if effectiveRole == RoleOps && opts.SkipVerify {
+		if err := verifyOpsReusableReceipt(root, latestManifest); err != nil {
+			return nil, "", err
+		}
+	}
+	if !opts.SkipVerify && ComputeWorkspaceDigest(root) != postDigest {
+		return nil, "", fmt.Errorf("提交前检测到工作区文件再次变化，交接物证与工作区不一致，已中止提交")
+	}
 
+	lockPath := GetLockPath(root)
+	cardPath := GetActiveRoleCardPath(root)
+	backups := captureFileBackups(snap.TaskPath, lockPath, cardPath)
+
+	latestManifest.Status = StatusHandoverReady
+	latestManifest.CurrentAgent = currentAgent
+	if opts.NextAgent != "" {
+		latestManifest.NextAgent = opts.NextAgent
+	} else {
+		latestManifest.NextAgent = "any"
+	}
+	latestManifest.CurrentRole = effectiveRole
+	if nextRole != "" {
+		latestManifest.NextRole = nextRole
+	} else if latestManifest.NextRole == "" {
+		latestManifest.NextRole = "any"
+	}
+	relReportPath := outPath
+	if rel, err := filepath.Rel(root, outPath); err == nil && !strings.HasPrefix(rel, "..") {
+		relReportPath = filepath.ToSlash(rel)
+	}
+	latestManifest.ReceiptHTML = relReportPath
+	latestManifest.ReceiptDigest = reportData.HTMLDigest
+	latestManifest.VerifyMode = verifyMode
+	latestManifest.SnapshotDigest = postDigest
+	if !opts.SkipVerify && testExecuted && testPassed {
+		latestManifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
+	}
+	latestManifest.Revision++
+
+	if strings.TrimSpace(opts.Note) != "" {
+		appendNoteToBody(latestManifest, opts.Note)
+	}
+	appendHandoverTimeline(latestManifest, currentAgent, latestManifest.NextAgent, relReportPath, opts.Note)
+
+	if err := writeActiveRoleCard(root, currentAgent, latestManifest.CurrentRole, latestManifest.TaskId); err != nil {
+		restoreFileBackups(backups)
+		return nil, "", err
+	}
+	if err := SaveTaskBoard(snap.TaskPath, latestManifest); err != nil {
+		restoreFileBackups(backups)
+		return nil, "", fmt.Errorf("保存交接任务看板失败: %w", err)
+	}
+	if err := releaseLockLocked(root, currentAgent, opts.Force); err != nil {
+		restoreFileBackups(backups)
+		return nil, "", fmt.Errorf("释放任务锁失败，已回滚交接状态: %w", err)
+	}
+
+	committed = true
+	return latestManifest, outPath, nil
+}
+
+// DoneTask 完成任务并流转至 DONE 终态，生成终态审查物证并在事务锁内释放互斥锁
+func DoneTask(opts HandoverOptions) (*TaskManifest, string, error) {
 	curRole, err := NormalizeRole(opts.CurrentRole)
 	if err != nil {
 		return nil, "", err
 	}
-	effectiveRole := curRole
-	if effectiveRole == "" {
-		effectiveRole = manifest.CurrentRole
-	}
 
+	snap, manifest, err := preflightRelayCheck("done", opts)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := assertSnapshotMatchesBaseline(snap, opts.Baseline); err != nil {
+		return nil, "", err
+	}
+	root := snap.RootDir
 	currentAgent := strings.TrimSpace(opts.CurrentAgent)
 	if currentAgent == "" {
 		currentAgent = strings.TrimSpace(DetectCurrentAgent(root))
 	}
-	if currentAgent == "" {
-		return nil, "", fmt.Errorf("无法确定任务交接者身份 (currentAgent 为空)，拒绝交接任务")
+
+	effectiveRole := snap.EffectiveRole
+	if effectiveRole == "" {
+		effectiveRole = curRole
 	}
-	if err := ensureLockOwner(root, currentAgent, opts.Force); err != nil {
-		return nil, "", err
+	if effectiveRole == "" {
+		effectiveRole = "none"
 	}
 
-	// 1. 验证门禁拦截
+	preDigest := opts.PreVerifyDigest
+	if preDigest == "" {
+		preDigest = ComputeWorkspaceDigest(root)
+	}
+
+	// 1. 锁外执行门禁拦截
 	var auditResult *guard.AuditResult
+	staticStatus := reporter.CheckSkipped
+	staticReason := "使用 --skip-verify 应急跳过静态审计"
+	dynamicStatus := reporter.CheckSkipped
+	dynamicReason := "使用 --skip-verify 应急跳过动态自检"
+	testExecuted := false
+	testPassed := false
+	testOutput := opts.TestOutput
+
 	if !opts.SkipVerify {
 		auditResult = guard.RunPreflightAudit(root)
 		if auditResult.HasErrors() {
 			return nil, "", fmt.Errorf("任务归档自检未通过，发现 %d 处阻断违规项，禁止交付！请先修复", len(auditResult.Violations))
 		}
+		staticStatus = reporter.CheckPassed
+		staticReason = ""
 		if !opts.TestPassed {
 			msg := opts.TestOutput
 			if msg == "" {
@@ -455,81 +886,160 @@ func DoneTask(opts HandoverOptions) (*TaskManifest, string, error) {
 			}
 			return nil, "", fmt.Errorf("任务归档动态自检未通过: %s，禁止交付！请先修复", msg)
 		}
+		testPassed = true
+		testExecuted, dynamicStatus, dynamicReason = resolveRelayDynamicStatus(opts)
+	} else {
+		auditResult = &guard.AuditResult{}
 	}
 
-	// 2. 编译终态审查报告物证
-	start := time.Now()
-	testPassed := true
-	testOutput := opts.TestOutput
-	if !opts.SkipVerify && !opts.TestPassed {
-		testPassed = false
-		if testOutput == "" {
-			testOutput = "(动态测试未通过，无标准输出)"
-		}
+	postDigest := ComputeWorkspaceDigest(root)
+	if !opts.SkipVerify && postDigest != preDigest {
+		return nil, "", fmt.Errorf("自检验证期间工作区文件发生变化，终态验证物证已失效，请重新执行归档")
 	}
-	outPath, _, rErr := reporter.BuildReport(reporter.ReportOptions{
-		RootDir:     root,
-		Duration:    time.Since(start).Round(time.Millisecond).String(),
-		AuditResult: auditResult,
-		TestPassed:  testPassed,
-		TestOutput:  testOutput,
+
+	verifyMode := "reverified"
+	if opts.SkipVerify {
+		verifyMode = "reused"
+		if manifest.ReceiptHTML == "" || manifest.ReceiptHTML == "none" {
+			verifyMode = "skipped"
+		}
+	} else if !testExecuted {
+		verifyMode = "static_only"
+	}
+
+	// 2. 锁外编译终态审查报告物证
+	start := time.Now()
+	outPath, reportData, rErr := reporter.BuildReport(reporter.ReportOptions{
+		RootDir:        root,
+		SkipGuard:      opts.SkipVerify,
+		Duration:       time.Since(start).Round(time.Millisecond).String(),
+		AuditResult:    auditResult,
+		StaticStatus:   staticStatus,
+		StaticReason:   staticReason,
+		TestExecuted:   testExecuted,
+		TestPassed:     testPassed,
+		TestOutput:     testOutput,
+		DynamicStatus:  dynamicStatus,
+		DynamicReason:  dynamicReason,
+		TaskID:         manifest.TaskId,
+		RelayRole:      effectiveRole,
+		SnapshotDigest: postDigest,
+		VerifyMode:     verifyMode,
 	})
 	if rErr != nil {
 		return nil, "", fmt.Errorf("编译交付物证报告失败: %w", rErr)
 	}
+	committed := false
+	defer func() {
+		if !committed && outPath != "" {
+			_ = os.Remove(outPath)
+		}
+	}()
 
-	latestDigest := ComputeWorkspaceDigest(root)
 	if effectiveRole == RoleOps && !opts.SkipVerify {
 		if _, statErr := os.Stat(outPath); statErr != nil {
 			return nil, "", fmt.Errorf("运维角色 [ops] 交付失败: 缺少有效审查物证文件 [%s]", outPath)
 		}
-		if latestDigest == "" || latestDigest == "none" {
+		if postDigest == "" || postDigest == "none" {
 			return nil, "", fmt.Errorf("运维角色 [ops] 交付失败: 无法计算有效源码快照摘要 snapshot_digest")
 		}
 	}
 
-	// 3. 更新 TASK.md 状态为 DONE
-	manifest.Status = StatusDone
-	manifest.CurrentAgent = currentAgent
-	manifest.NextAgent = "none"
-	if effectiveRole != "" {
-		manifest.CurrentRole = effectiveRole
-	} else if manifest.CurrentRole == "" {
-		manifest.CurrentRole = "none"
+	// 3. 事务锁内复核并原子提交看板、角色卡与释放锁
+	releaseGuard, gErr := acquireLockTransitionGuard(root)
+	if gErr != nil {
+		return nil, "", gErr
 	}
-	manifest.NextRole = "none"
+	defer releaseGuard()
+
+	latestManifest, err := LoadTaskBoard(snap.TaskPath)
+	if err != nil {
+		return nil, "", err
+	}
+	latestLock, err := ReadLock(root)
+	if err != nil {
+		return nil, "", err
+	}
+	expected := snap
+	if opts.Baseline != nil {
+		expected.TaskId = opts.Baseline.TaskID
+		expected.Status = opts.Baseline.Status
+		expected.Revision = opts.Baseline.Revision
+		expected.LockGeneration = opts.Baseline.LockGeneration
+		expected.LockOwner = opts.Baseline.LockOwner
+		expected.LockSession = opts.Baseline.LockSession
+	}
+	if latestManifest.TaskId != expected.TaskId || latestManifest.Status != expected.Status || latestManifest.Revision != expected.Revision {
+		return nil, "", fmt.Errorf("并发冲突：任务看板在归档验证期间已被其他会话更新，取消本次归档")
+	}
+	if latestLock == nil || latestLock.Generation != expected.LockGeneration || latestLock.OwnerAgent != expected.LockOwner || latestLock.SessionId != expected.LockSession {
+		return nil, "", fmt.Errorf("并发冲突：任务租约锁在归档验证期间已发生变更，取消本次归档")
+	}
+	if _, err := validateLockAndRole(latestManifest, latestLock, currentAgent, opts.CurrentRole, opts.Force); err != nil {
+		return nil, "", err
+	}
+	if effectiveRole == RoleOps && opts.SkipVerify {
+		if err := verifyOpsReusableReceipt(root, latestManifest); err != nil {
+			return nil, "", err
+		}
+	}
+	if !opts.SkipVerify && ComputeWorkspaceDigest(root) != postDigest {
+		return nil, "", fmt.Errorf("提交前检测到工作区文件发生变化，终态物证与工作区不一致，已中止提交")
+	}
+
+	lockPath := GetLockPath(root)
+	cardPath := GetActiveRoleCardPath(root)
+	backups := captureFileBackups(snap.TaskPath, lockPath, cardPath)
+
+	latestManifest.Status = StatusDone
+	latestManifest.CurrentAgent = currentAgent
+	latestManifest.NextAgent = "none"
+	latestManifest.CurrentRole = effectiveRole
+	latestManifest.NextRole = "none"
 
 	relReportPath := outPath
 	if rel, err := filepath.Rel(root, outPath); err == nil && !strings.HasPrefix(rel, "..") {
-		relReportPath = rel
+		relReportPath = filepath.ToSlash(rel)
 	}
-	manifest.ReceiptHTML = relReportPath
-	manifest.SnapshotDigest = latestDigest
-	manifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
-
-	if err := writeActiveRoleCard(root, currentAgent, manifest.CurrentRole, manifest.TaskId); err != nil {
-		return nil, "", err
+	latestManifest.ReceiptHTML = relReportPath
+	latestManifest.ReceiptDigest = reportData.HTMLDigest
+	latestManifest.VerifyMode = verifyMode
+	latestManifest.SnapshotDigest = postDigest
+	if !opts.SkipVerify && testExecuted && testPassed {
+		latestManifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
 	}
+	latestManifest.Revision++
 
-	note := opts.Note
-	if strings.TrimSpace(note) == "" {
-		note = "任务完成，经全量自检通过并归档"
+	note := strings.TrimSpace(opts.Note)
+	if note == "" {
+		if opts.SkipVerify {
+			note = "任务已归档（注意：本次使用 --skip-verify 跳过验证）"
+		} else if !testExecuted {
+			note = "任务已归档（仅通过静态合规检查，未执行动态测试）"
+		} else {
+			note = "任务完成，经全量自检通过并归档"
+		}
 	}
 	if effectiveRole == RoleOps {
-		note = fmt.Sprintf("%s [role=ops, snapshot_digest=%s]", note, manifest.SnapshotDigest)
+		note = fmt.Sprintf("%s [role=ops, snapshot_digest=%s, verify_mode=%s]", note, latestManifest.SnapshotDigest, verifyMode)
 	}
-	appendHandoverTimeline(manifest, currentAgent, "none (DONE)", relReportPath, "🏁 "+note)
+	appendHandoverTimeline(latestManifest, currentAgent, "none (DONE)", relReportPath, "🏁 "+note)
 
-	if err := SaveTaskBoard(taskPath, manifest); err != nil {
+	if err := writeActiveRoleCard(root, currentAgent, latestManifest.CurrentRole, latestManifest.TaskId); err != nil {
+		restoreFileBackups(backups)
+		return nil, "", err
+	}
+	if err := SaveTaskBoard(snap.TaskPath, latestManifest); err != nil {
+		restoreFileBackups(backups)
 		return nil, "", fmt.Errorf("保存任务看板失败: %w", err)
 	}
-
-	// 4. 彻底释放锁
-	if err := ReleaseLock(root, currentAgent, opts.Force); err != nil {
-		return nil, "", fmt.Errorf("任务归档状态已保存，但释放任务锁失败: %w", err)
+	if err := releaseLockLocked(root, currentAgent, opts.Force); err != nil {
+		restoreFileBackups(backups)
+		return nil, "", fmt.Errorf("释放任务锁失败，已回滚归档状态: %w", err)
 	}
 
-	return manifest, outPath, nil
+	committed = true
+	return latestManifest, outPath, nil
 }
 
 // ResumeTask 新 Agent 唤醒接棒
@@ -537,21 +1047,27 @@ func ResumeTask(rootDir string, agent string) (*ResumeResult, error) {
 	return ResumeTaskWithRole(rootDir, agent, "")
 }
 
-// ResumeTaskWithRole 新 Agent 按指定或继承角色唤醒接棒
+// ResumeTaskWithRole 新 Agent 按指定或继承角色唤醒接棒（全流程位于统一事务锁内）
 func ResumeTaskWithRole(rootDir, agent, role string) (*ResumeResult, error) {
 	normRole, err := NormalizeRole(role)
 	if err != nil {
 		return nil, err
 	}
+	root := resolveRelayRoot(rootDir)
 
-	root := rootDir
-	if root == "" {
-		root = "."
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		agent = strings.TrimSpace(DetectCurrentAgent(root))
 	}
-	repoRoot, err := git.GetRepoRoot(root)
-	if err == nil && repoRoot != "" {
-		root = repoRoot
+	if agent == "" {
+		return nil, fmt.Errorf("无法确定任务执行者身份 (agent 为空且未能从当前环境中推断)，拒绝恢复任务")
 	}
+
+	releaseGuard, gErr := acquireLockTransitionGuard(root)
+	if gErr != nil {
+		return nil, gErr
+	}
+	defer releaseGuard()
 
 	taskPath := filepath.Join(root, "TASK.md")
 	if _, err := os.Stat(taskPath); os.IsNotExist(err) {
@@ -562,32 +1078,26 @@ func ResumeTaskWithRole(rootDir, agent, role string) (*ResumeResult, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	agent = strings.TrimSpace(agent)
-	if agent == "" {
-		agent = strings.TrimSpace(DetectCurrentAgent(root))
-	}
-	if agent == "" {
-		return nil, fmt.Errorf("无法确定任务执行者身份 (agent 为空且未能从当前环境中推断)，拒绝恢复任务")
+	if err := validateRelayTransition("resume", manifest.Status, false); err != nil {
+		return nil, err
 	}
 
-	if manifest.Status == StatusHandoverReady &&
-		manifest.NextAgent != "" &&
+	if manifest.NextAgent != "" &&
 		!strings.EqualFold(manifest.NextAgent, "any") &&
 		!strings.EqualFold(manifest.NextAgent, "none") &&
 		!strings.EqualFold(manifest.NextAgent, agent) {
 		return nil, fmt.Errorf("当前任务指定由 [%s] 接棒，拒绝 [%s] 越权接棒 (如需强制接管请使用 agate task claim --force)", manifest.NextAgent, agent)
 	}
 
+	reqRole := strings.ToLower(strings.TrimSpace(role))
 	effectiveRole := normRole
-	if manifest.Status == StatusHandoverReady &&
-		manifest.NextRole != "" &&
+	if manifest.NextRole != "" &&
 		!strings.EqualFold(manifest.NextRole, "any") &&
 		!strings.EqualFold(manifest.NextRole, "none") {
-		if effectiveRole != "" && effectiveRole != "any" && effectiveRole != "none" && !strings.EqualFold(manifest.NextRole, effectiveRole) {
-			return nil, fmt.Errorf("当前任务指定由角色 [%s] 接棒，拒绝角色 [%s] 越权接棒 (如需强制接管请使用 agate task claim --force)", manifest.NextRole, effectiveRole)
+		if reqRole != "" && !strings.EqualFold(manifest.NextRole, reqRole) {
+			return nil, fmt.Errorf("当前任务指定由角色 [%s] 接棒，拒绝角色 [%s] 越权接棒 (如需强制接管请使用 agate task claim --force)", manifest.NextRole, reqRole)
 		}
-		if effectiveRole == "" {
+		if reqRole == "" {
 			effectiveRole = strings.ToLower(strings.TrimSpace(manifest.NextRole))
 		}
 	}
@@ -599,9 +1109,13 @@ func ResumeTaskWithRole(rootDir, agent, role string) (*ResumeResult, error) {
 		receiptMissing = true
 	} else {
 		receiptFullPath := filepath.Join(root, filepath.FromSlash(manifest.ReceiptHTML))
-		if _, err := os.Stat(receiptFullPath); os.IsNotExist(err) {
+		actualDigest, dErr := fileSHA256(receiptFullPath)
+		if dErr != nil {
 			receiptMissing = true
 			warnings = append(warnings, "交接审查物证文件缺失: "+manifest.ReceiptHTML)
+		} else if manifest.ReceiptDigest != "" && manifest.ReceiptDigest != actualDigest {
+			receiptMissing = true
+			warnings = append(warnings, "交接审查物证校验值与看板记录不一致，物证文件可能已被替换")
 		}
 	}
 	if manifest.SnapshotDigest != "" && manifest.SnapshotDigest != "none" {
@@ -614,18 +1128,18 @@ func ResumeTaskWithRole(rootDir, agent, role string) (*ResumeResult, error) {
 		warnings = append(warnings, fmt.Sprintf("[角色复验门禁:%s] 检测到前序交接快照已过期或审查物证缺失，阻塞直接放行，请立即运行 agate verify 完成复验", effectiveRole))
 	}
 
-	// 认领接棒并直接流转至 IN_PROGRESS，避免重复写盘
-	manifest, lock, cErr := claimTaskWithStatus(root, agent, effectiveRole, manifest.Status == StatusHandoverReady, StatusInProgress)
+	// 在同一事务锁内直接完成抢锁、看板与角色卡提交
+	updatedManifest, lock, cErr := claimTaskLocked(root, agent, effectiveRole, true, StatusInProgress)
 	if cErr != nil {
 		return nil, cErr
 	}
 
-	quartet := ExtractHandoverQuartet(manifest.Body)
+	quartet := ExtractHandoverQuartet(updatedManifest.Body)
 
 	return &ResumeResult{
-		Manifest:    manifest,
+		Manifest:    updatedManifest,
 		Quartet:     quartet,
-		ReceiptHTML: manifest.ReceiptHTML,
+		ReceiptHTML: updatedManifest.ReceiptHTML,
 		Lock:        lock,
 		Warnings:    warnings,
 	}, nil
@@ -633,14 +1147,7 @@ func ResumeTaskWithRole(rootDir, agent, role string) (*ResumeResult, error) {
 
 // GetTaskStatus 获取当前任务看板与锁综合状态
 func GetTaskStatus(rootDir string) (*TaskStatusResult, error) {
-	root := rootDir
-	if root == "" {
-		root = "."
-	}
-	repoRoot, err := git.GetRepoRoot(root)
-	if err == nil && repoRoot != "" {
-		root = repoRoot
-	}
+	root := resolveRelayRoot(rootDir)
 
 	taskPath := filepath.Join(root, "TASK.md")
 	manifest, err := LoadTaskBoard(taskPath)

@@ -26,9 +26,10 @@ type NativeSnapshot struct {
 	Host             string               `json:"host"`
 	SessionID        string               `json:"session_id"`
 	WorkspaceID      string               `json:"workspace_id"`
-	WorkspaceRoot    string               `json:"workspace_root,omitempty"`
-	ActiveTurnID     string               `json:"active_turn_id"`
-	ContextPath      string               `json:"context_path,omitempty"`
+	WorkspaceRoot      string               `json:"workspace_root,omitempty"`
+	ActiveTurnID       string               `json:"active_turn_id"`
+	ActiveTurnExplicit bool                 `json:"active_turn_explicit,omitempty"`
+	ContextPath        string               `json:"context_path,omitempty"`
 	DeliveryMode     string               `json:"delivery_mode,omitempty"`
 	ObservedRead     bool                 `json:"observed_read"`
 	ObservedReadPath string               `json:"observed_read_path,omitempty"`
@@ -197,4 +198,185 @@ func (s *NativeStore) WithLock(sessionID string, fn func() error) error {
 	}
 	defer unlockSessionFile(f)
 	return fn()
+}
+
+// UpdateDiagnosisForWorkspace 统一更新诊断状态：优先定位当前工作区的 v2 会话快照，
+// 持锁校验工作区、会话与当前轮次（拒绝跨工作区或已结束轮次），并向后兼容 v1 请求记录。
+func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status DiagnosisStatus, summary string) (string, DiagnosisStatus, error) {
+	switch status {
+	case DiagnosisUndiagnosed, DiagnosisHypothesis, DiagnosisConfirmed, DiagnosisNotApplicable:
+	default:
+		return "", "", fmt.Errorf("非法的诊断状态 %q", status)
+	}
+	if status == DiagnosisConfirmed {
+		if err := ValidateDiagnosisOutput(summary, status); err != nil {
+			return "", "", err
+		}
+	}
+
+	absWork, err := filepath.Abs(filepath.Clean(firstText(workDir, ".")))
+	if err != nil {
+		return "", "", fmt.Errorf("无法解析当前工作区路径: %w", err)
+	}
+	targetWSHash := hashText(absWork)
+
+	v2Root := filepath.Join(commonDir, "agate", "requests", "v2")
+	hostEntries, readErr := os.ReadDir(v2Root)
+	if readErr == nil {
+		type v2Match struct {
+			storeDir  string
+			host      string
+			sessionID string
+			wsRoot    string
+			staleTurn bool
+		}
+		var currentMatch *v2Match
+		var endedMatch bool
+		var otherWorkspaceMatch bool
+
+		for _, hostEntry := range hostEntries {
+			if !hostEntry.IsDir() {
+				continue
+			}
+			hostDir := filepath.Join(v2Root, hostEntry.Name())
+			wsEntries, wsErr := os.ReadDir(hostDir)
+			if wsErr != nil {
+				continue
+			}
+			for _, wsEntry := range wsEntries {
+				if !wsEntry.IsDir() {
+					continue
+				}
+				storeDir := filepath.Join(hostDir, wsEntry.Name())
+				files, fErr := os.ReadDir(storeDir)
+				if fErr != nil {
+					continue
+				}
+				for _, f := range files {
+					if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+						continue
+					}
+					data, err := os.ReadFile(filepath.Join(storeDir, f.Name()))
+					if err != nil {
+						continue
+					}
+					var snap NativeSnapshot
+					if json.Unmarshal(data, &snap) != nil || strings.TrimSpace(snap.SessionID) == "" {
+						continue
+					}
+					snapWS := filepath.Clean(firstText(snap.WorkspaceRoot, absWork))
+					isSameWS := wsEntry.Name() == targetWSHash && sameWorkspacePath(snapWS, absWork)
+					activeKey := ""
+					if strings.TrimSpace(snap.ActiveTurnID) != "" {
+						activeKey = RecordID(snap.SessionID, snap.ActiveTurnID, snapWS)
+					}
+					planKey := ""
+					if snap.PlanCandidate != nil && strings.TrimSpace(snap.PlanCandidate.TurnID) != "" {
+						planKey = RecordID(snap.SessionID, snap.PlanCandidate.TurnID, snapWS)
+					}
+					matchesActive := (activeKey != "" && activeKey == reqID) || (snap.SessionID == reqID && snap.ActiveTurnID != "")
+					matchesEndedPlan := planKey != "" && planKey == reqID && planKey != activeKey
+
+					if !matchesActive && !matchesEndedPlan {
+						continue
+					}
+					if !isSameWS {
+						otherWorkspaceMatch = true
+						continue
+					}
+					if matchesEndedPlan || snap.Consumed {
+						endedMatch = true
+						continue
+					}
+					currentMatch = &v2Match{
+						storeDir:  storeDir,
+						host:      hostEntry.Name(),
+						sessionID: snap.SessionID,
+						wsRoot:    snapWS,
+					}
+					break
+				}
+				if currentMatch != nil {
+					break
+				}
+			}
+			if currentMatch != nil {
+				break
+			}
+		}
+
+		if currentMatch != nil {
+			store := NewNativeStore(currentMatch.storeDir)
+			var updatedStatus DiagnosisStatus
+			var updateErr error
+			lockErr := store.WithLock(currentMatch.sessionID, func() error {
+				snap, err := store.LoadSnapshot(currentMatch.sessionID, currentMatch.host, absWork)
+				if err != nil {
+					updateErr = err
+					return nil
+				}
+				if !sameWorkspacePath(firstText(snap.WorkspaceRoot, absWork), absWork) {
+					updateErr = fmt.Errorf("工作区已变化，拒绝更新跨工作区诊断状态")
+					return nil
+				}
+				if snap.SessionID != currentMatch.sessionID {
+					updateErr = fmt.Errorf("会话标识不匹配，拒绝更新诊断状态")
+					return nil
+				}
+				if strings.TrimSpace(snap.ActiveTurnID) == "" || snap.Consumed {
+					updateErr = fmt.Errorf("请求轮次已结束，拒绝更新过期轮次的诊断状态")
+					return nil
+				}
+				curActiveKey := RecordID(snap.SessionID, snap.ActiveTurnID, firstText(snap.WorkspaceRoot, absWork))
+				if curActiveKey != reqID && snap.SessionID != reqID {
+					updateErr = fmt.Errorf("请求轮次已切换，拒绝更新过期轮次的诊断状态")
+					return nil
+				}
+				snap.Diagnosis = status
+				if strings.TrimSpace(summary) != "" {
+					snap.DiagnosisSummary = strings.TrimSpace(summary)
+				}
+				if snap.PlanCandidate != nil {
+					snap.PlanCandidate.Diagnosis = status
+					if strings.TrimSpace(summary) != "" {
+						snap.PlanCandidate.PlanSummary = strings.TrimSpace(summary)
+					}
+				}
+				if err := store.SaveSnapshot(snap); err != nil {
+					updateErr = err
+					return nil
+				}
+				updatedStatus = snap.Diagnosis
+				return nil
+			})
+			if lockErr != nil {
+				return "", "", lockErr
+			}
+			if updateErr != nil {
+				return "", "", updateErr
+			}
+			return reqID, updatedStatus, nil
+		}
+		if endedMatch {
+			return "", "", fmt.Errorf("请求轮次已结束，拒绝更新过期轮次的诊断状态")
+		}
+		if otherWorkspaceMatch {
+			return "", "", fmt.Errorf("请求属于其他工作区，拒绝跨工作区更新诊断状态")
+		}
+	}
+
+	// 兼容旧版 v1 请求记录（校验工作区一致）
+	v1Dir := filepath.Join(commonDir, "agate", "requests")
+	state, loadErr := LoadRequestState(v1Dir, reqID)
+	if loadErr != nil {
+		return "", "", loadErr
+	}
+	if state.WorkspaceID != "" && state.WorkspaceID != targetWSHash {
+		return "", "", fmt.Errorf("请求属于其他工作区，拒绝跨工作区更新诊断状态")
+	}
+	updated, diagErr := UpdateDiagnosisState(v1Dir, reqID, status, summary)
+	if diagErr != nil {
+		return "", "", diagErr
+	}
+	return updated.RequestID, updated.Diagnosis, nil
 }

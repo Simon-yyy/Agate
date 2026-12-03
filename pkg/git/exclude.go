@@ -26,6 +26,7 @@ var DefaultExcludedItems = []string{
 	"CLAUDE.md",
 	"TASK.md",
 	"MEMORY.md",
+	".agate/config.local.toml",
 	".ignore",
 	"*.agate.bak",
 	".vscode/",

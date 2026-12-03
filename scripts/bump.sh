@@ -58,6 +58,23 @@ case "$BUMP_TYPE" in
         ;;
 esac
 
+if [ "$DO_RELEASE" = true ]; then
+    STAGED_FILES=$(git diff --cached --name-only)
+    if [ -n "$STAGED_FILES" ]; then
+        echo "[FAIL] 拒绝发布：暂存区存在未提交变更 ($STAGED_FILES)"
+        exit 1
+    fi
+    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+    if [ -z "$CURRENT_BRANCH" ] || [ "$CURRENT_BRANCH" = "HEAD" ]; then
+        echo "[FAIL] 拒绝发布：无法确定当前分支 (可能处于 detached HEAD)"
+        exit 1
+    fi
+    if git rev-parse -q --verify "refs/tags/v$NEW_VERSION" >/dev/null 2>&1; then
+        echo "[FAIL] 拒绝发布：标签 v$NEW_VERSION 已存在"
+        exit 1
+    fi
+fi
+
 echo "=== [Agate 版本升级] ==="
 echo "当前版本: v$CURRENT_VERSION"
 echo "升级目标: v$NEW_VERSION"
@@ -95,16 +112,16 @@ echo -e "\n\033[92m[✓] 本地版本升级完毕: v$NEW_VERSION\033[0m"
 
 # 6. 若指定了 --release 或在交互模式下提示
 if [ "$DO_RELEASE" = true ]; then
-    echo "[+] 正在提交并推送 Release 标签 (v$NEW_VERSION)..."
-    git add "$ROOT_FILE" scripts/
+    echo "[+] 正在提交并推送 Release 标签 (v$NEW_VERSION) on $CURRENT_BRANCH..."
+    git add -- "$ROOT_FILE"
     git commit -m "chore(release): bump version to v$NEW_VERSION"
     git tag -a "v$NEW_VERSION" -m "release: v$NEW_VERSION"
-    ALLOW_AUTOMATED_PUSH=1 git push origin main
+    ALLOW_AUTOMATED_PUSH=1 git push origin "$CURRENT_BRANCH"
     ALLOW_AUTOMATED_PUSH=1 git push origin "v$NEW_VERSION"
     echo -e "\033[92m[✓] Release 标签 v$NEW_VERSION 已推送，GitHub Actions 已自动触发云端发布！\033[0m"
 else
     echo -e "💡 提示：如需将此版本自动发布至 GitHub Releases，可执行："
-    echo -e "   \033[96mgit add cmd/root.go && git commit -m \"chore(release): bump version to v$NEW_VERSION\"\033[0m"
+    echo -e "   \033[96mgit add $ROOT_FILE && git commit -m \"chore(release): bump version to v$NEW_VERSION\"\033[0m"
     echo -e "   \033[96mgit tag -a \"v$NEW_VERSION\" -m \"release: v$NEW_VERSION\"\033[0m"
     echo -e "   \033[96mALLOW_AUTOMATED_PUSH=1 git push origin main && ALLOW_AUTOMATED_PUSH=1 git push origin v$NEW_VERSION\033[0m"
     echo -e "   或下次直接运行: \033[93m./scripts/bump.sh --release\033[0m 自动完成全流程发布。"

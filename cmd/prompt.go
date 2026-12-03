@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"agate/pkg/git"
@@ -71,12 +70,15 @@ TASK.md 任务看板与 MEMORY.md 避坑卡片进行确定性动态锚定，生�
 			if dirErr != nil {
 				return dirErr
 			}
-			recordDir := filepath.Join(commonDir, "agate", "requests")
-			updated, diagErr := prompt.UpdateDiagnosisState(recordDir, reqID, prompt.DiagnosisStatus(setDiag), evidence)
+			workDir, wdErr := os.Getwd()
+			if wdErr != nil {
+				return wdErr
+			}
+			updatedID, updatedStatus, diagErr := prompt.UpdateDiagnosisForWorkspace(commonDir, workDir, reqID, prompt.DiagnosisStatus(setDiag), evidence)
 			if diagErr != nil {
 				return diagErr
 			}
-			cmd.Printf("[i] 请求 %s 诊断状态已更新为 %s\n", updated.RequestID, updated.Diagnosis)
+			cmd.Printf("[i] 请求 %s 诊断状态已更新为 %s\n", updatedID, updatedStatus)
 			return nil
 		}
 

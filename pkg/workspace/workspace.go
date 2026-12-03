@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,8 +27,11 @@ type WorkspaceSettings struct {
 
 // WorkspaceConfig VSCode .code-workspace 顶层结构
 type WorkspaceConfig struct {
-	Folders  []WorkspaceFolder `json:"folders"`
-	Settings WorkspaceSettings `json:"settings"`
+	Folders      []WorkspaceFolder `json:"folders"`
+	Settings     WorkspaceSettings `json:"settings"`
+	AgateManaged bool              `json:"agateManaged,omitempty"`
+	AgateTarget  string            `json:"agateTarget,omitempty"`
+	AgateDigest  string            `json:"agateDigest,omitempty"`
 }
 
 // TargetView 单个工具的独立视图计划
@@ -54,14 +59,6 @@ var protectedPaths = map[string]bool{
 	"MEMORY.md":           true,
 }
 
-var builtinRulePaths = map[string]string{
-	"codex":       "AGENTS.md",
-	"antigravity": ".gemini/GEMINI.md",
-	"cursor":      ".cursorrules",
-	"claude":      "CLAUDE.md",
-	"windsurf":    ".windsurfrules",
-}
-
 // NormalizeTarget 归一化工具名称
 func NormalizeTarget(target string) string {
 	t := strings.ToLower(strings.TrimSpace(target))
@@ -86,18 +83,15 @@ func isSafeTargetName(target string) bool {
 }
 
 // SupportsWorkspaceView 判定目标工具是否支持生成 GUI .code-workspace 独立视图
-// cursor、antigravity（及 gemini）、windsurf 以及自定义档案支持生成 .code-workspace；
-// codex、claude 为纯 CLI / 非 VSCode 工作区工具，明确标记为不支持 GUI .code-workspace 过滤。
+// 纯 CLI / 非 VSCode 工作区工具标记为不支持，GUI 工具与自定义档案支持。
 func SupportsWorkspaceView(target string) bool {
 	t := NormalizeTarget(target)
 	if !isSafeTargetName(t) || t == "all" {
 		return false
 	}
 	switch t {
-	case "codex", "claude":
+	case "codex", "claude", "opencode", "qwen-code", "antigravity-cli", "gemini-cli":
 		return false
-	case "cursor", "antigravity", "windsurf":
-		return true
 	default:
 		return true
 	}
@@ -125,10 +119,17 @@ func isProtectedOrDirectoryPath(p string) bool {
 	return false
 }
 
+// mergeRulePaths 从统一工具注册表（全部内置+扩展档案）及自定义档案提取有效规则路径。
 func mergeRulePaths(profiles map[agent.Kind]agent.Profile) map[string]string {
-	merged := make(map[string]string, len(builtinRulePaths)+len(profiles))
-	for k, v := range builtinRulePaths {
-		merged[k] = cleanRulePath(v)
+	merged := make(map[string]string)
+	for k, prof := range agent.BuiltinProfiles() {
+		name := NormalizeTarget(string(k))
+		if !isSafeTargetName(name) {
+			continue
+		}
+		if cleaned := cleanRulePath(prof.Path); cleaned != "" {
+			merged[name] = cleaned
+		}
 	}
 	for k, prof := range profiles {
 		name := NormalizeTarget(string(k))
@@ -140,6 +141,71 @@ func mergeRulePaths(profiles map[agent.Kind]agent.Profile) map[string]string {
 		}
 	}
 	return merged
+}
+
+func computeWorkspaceConfigDigest(cfg WorkspaceConfig) string {
+	canonical := struct {
+		Folders  []WorkspaceFolder `json:"folders"`
+		Settings WorkspaceSettings `json:"settings"`
+	}{
+		Folders:  cfg.Folders,
+		Settings: cfg.Settings,
+	}
+	raw, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func verifyManagedWorkspaceFile(fullPath string, expectedTarget string) (managed bool, conflictReason string) {
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return false, fmt.Sprintf("读取工作区文件失败: %v", err)
+	}
+	var cfg WorkspaceConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false, "非有效 JSON 或用户自建工作区文件"
+	}
+	if !cfg.AgateManaged || strings.TrimSpace(cfg.AgateDigest) == "" {
+		return false, "缺少 Agate 托管归属标识（用户自建或旧版文件）"
+	}
+	if expectedTarget != "" && cfg.AgateTarget != "" && NormalizeTarget(cfg.AgateTarget) != NormalizeTarget(expectedTarget) {
+		return false, fmt.Sprintf("文件托管目标 %q 与操作目标 %q 不一致", cfg.AgateTarget, expectedTarget)
+	}
+	if computeWorkspaceConfigDigest(cfg) != cfg.AgateDigest {
+		return false, "文件已被用户手动编辑（内容校验值不匹配）"
+	}
+	var rawObj map[string]any
+	if err := json.Unmarshal(data, &rawObj); err != nil {
+		return false, "非有效 JSON 工作区文件"
+	}
+	for key := range rawObj {
+		switch key {
+		case "folders", "settings", "agateManaged", "agateTarget", "agateDigest":
+		default:
+			return false, fmt.Sprintf("文件已被用户手动扩展配置（包含额外顶层字段 %q）", key)
+		}
+	}
+	if settingsObj, ok := rawObj["settings"].(map[string]any); ok {
+		for key := range settingsObj {
+			if key != "files.exclude" {
+				return false, fmt.Sprintf("文件已被用户手动扩展配置（包含额外设置项 %q）", key)
+			}
+		}
+	}
+	if foldersArr, ok := rawObj["folders"].([]any); ok {
+		for _, item := range foldersArr {
+			folderMap, ok := item.(map[string]any)
+			if !ok {
+				return false, "文件已被用户手动修改 folders 结构"
+			}
+			for key := range folderMap {
+				if key != "path" {
+					return false, fmt.Sprintf("文件已被用户手动扩展 folders 配置（包含额外字段 %q）", key)
+				}
+			}
+		}
+	}
+	return true, ""
 }
 
 func resolveRequestedTargets(targets []string, known map[string]string) ([]string, error) {
@@ -241,6 +307,18 @@ func BuildViewPlan(root string, targets []string, profiles map[agent.Kind]agent.
 		sort.Strings(hiddenPaths)
 
 		wsFile := filepath.Join(root, ".ai-memory", "workspaces", target+".code-workspace")
+		cfg := WorkspaceConfig{
+			Folders: []WorkspaceFolder{
+				{Path: "../.."},
+			},
+			Settings: WorkspaceSettings{
+				FilesExclude: excludeMap,
+			},
+			AgateManaged: true,
+			AgateTarget:  target,
+		}
+		cfg.AgateDigest = computeWorkspaceConfigDigest(cfg)
+
 		plan.Views = append(plan.Views, TargetView{
 			Target:        target,
 			Supported:     true,
@@ -248,24 +326,32 @@ func BuildViewPlan(root string, targets []string, profiles map[agent.Kind]agent.
 			WorkspacePath: wsFile,
 			HiddenPaths:   hiddenPaths,
 			VisiblePaths:  []string{selfPath, "MAP.md", "contexts/context.md", "TASK.md", "MEMORY.md"},
-			Config: WorkspaceConfig{
-				Folders: []WorkspaceFolder{
-					{Path: "../.."},
-				},
-				Settings: WorkspaceSettings{
-					FilesExclude: excludeMap,
-				},
-			},
+			Config:        cfg,
 		})
 	}
 
 	return plan, nil
 }
 
-// ApplyViewPlan 原子写入生成各工具独立的 .code-workspace 文件
+// ApplyViewPlan 原子写入生成各工具独立的 .code-workspace 文件（遇用户自建或手动修改过的同名文件时保留并拒绝覆盖）
 func ApplyViewPlan(plan *ViewPlan) ([]string, error) {
 	if plan == nil {
 		return nil, fmt.Errorf("视图计划不能为空")
+	}
+
+	var conflicts []string
+	for _, view := range plan.Views {
+		if !view.Supported || strings.TrimSpace(view.WorkspacePath) == "" {
+			continue
+		}
+		if _, statErr := os.Stat(view.WorkspacePath); statErr == nil {
+			if managed, reason := verifyManagedWorkspaceFile(view.WorkspacePath, view.Target); !managed {
+				conflicts = append(conflicts, fmt.Sprintf("%s (%s)", filepath.Base(view.WorkspacePath), reason))
+			}
+		}
+	}
+	if len(conflicts) > 0 {
+		return nil, fmt.Errorf("检测到非 Agate 托管或已被手动修改的工作区视图文件，已保留原文件拒绝覆盖: %s", strings.Join(conflicts, "; "))
 	}
 
 	var written []string
@@ -290,7 +376,7 @@ func ApplyViewPlan(plan *ViewPlan) ([]string, error) {
 	return written, nil
 }
 
-// RestoreViews 删除对应或全部 .ai-memory/workspaces/*.code-workspace 视图文件，恢复原始展示
+// RestoreViews 只清理确认由 Agate 托管且未被手动编辑的 .code-workspace 文件，保留用户文件或已编辑文件并提示冲突
 func RestoreViews(root string, targets []string) ([]string, error) {
 	if strings.TrimSpace(root) == "" {
 		root = "."
@@ -317,6 +403,7 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 	}
 
 	var removed []string
+	var conflicts []string
 	if restoreAll {
 		entries, err := os.ReadDir(wsDir)
 		if err != nil {
@@ -330,12 +417,19 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 				continue
 			}
 			fullPath := filepath.Join(wsDir, entry.Name())
+			if managed, reason := verifyManagedWorkspaceFile(fullPath, ""); !managed {
+				conflicts = append(conflicts, fmt.Sprintf("%s (%s)", entry.Name(), reason))
+				continue
+			}
 			if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
-				return nil, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
+				return removed, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
 			}
 			removed = append(removed, fullPath)
 		}
 		sort.Strings(removed)
+		if len(conflicts) > 0 {
+			return removed, fmt.Errorf("已清理 %d 个托管视图，同时保留了用户自建或已手动编辑的文件: %s", len(removed), strings.Join(conflicts, "; "))
+		}
 		return removed, nil
 	}
 
@@ -350,14 +444,21 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, fmt.Errorf("检查工作区视图文件失败 [%s]: %w", fullPath, err)
+			return removed, fmt.Errorf("检查工作区视图文件失败 [%s]: %w", fullPath, err)
+		}
+		if managed, reason := verifyManagedWorkspaceFile(fullPath, t); !managed {
+			conflicts = append(conflicts, fmt.Sprintf("%s (%s)", filepath.Base(fullPath), reason))
+			continue
 		}
 		if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
-			return nil, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
+			return removed, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
 		}
 		removed = append(removed, fullPath)
 	}
 	sort.Strings(removed)
+	if len(conflicts) > 0 {
+		return removed, fmt.Errorf("已清理 %d 个托管视图，同时保留了用户自建或已手动编辑的文件: %s", len(removed), strings.Join(conflicts, "; "))
+	}
 	return removed, nil
 }
 

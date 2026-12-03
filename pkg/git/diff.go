@@ -2,6 +2,7 @@ package git
 
 import (
 	"bytes"
+	"fmt"
 	"os/exec"
 	"strings"
 )
@@ -21,11 +22,44 @@ func GetGitDiff(staged bool, dir ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = root
 	var stdout bytes.Buffer
+	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", err
+		return "", fmt.Errorf("git diff 失败: %s: %w", strings.TrimSpace(stderr.String()), err)
 	}
 
+	return stdout.String(), nil
+}
+
+// GetGitDiffRange 获取两个 Git 提交/引用范围之间的 Diff 文本（用于 CI PR 与推送基线对比）。
+func GetGitDiffRange(base, head string, dir ...string) (string, error) {
+	root, err := GetRepoRoot(dir...)
+	if err != nil {
+		return "", err
+	}
+	base = strings.TrimSpace(base)
+	head = strings.TrimSpace(head)
+	if base == "" || head == "" || strings.HasPrefix(base, "-") || strings.HasPrefix(head, "-") {
+		return "", fmt.Errorf("非法的 Diff 提交范围: base=%q head=%q", base, head)
+	}
+	for _, ref := range []string{base, head} {
+		chk := exec.Command("git", "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		chk.Dir = root
+		if err := chk.Run(); err != nil {
+			return "", fmt.Errorf("无法解析 Diff 基线提交 %q: %w", ref, err)
+		}
+	}
+
+	cmd := exec.Command("git", "-c", "core.quotepath=false", "diff", base+".."+head)
+	cmd.Dir = root
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git diff %s..%s 失败: %s: %w", base, head, strings.TrimSpace(stderr.String()), err)
+	}
 	return stdout.String(), nil
 }
 

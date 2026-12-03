@@ -127,6 +127,11 @@ func ParseSessionContext(raw string, now time.Time) (*SessionContext, []string, 
 		return nil, append(warnings, fmt.Sprintf("会话声明已于 %s 过期 (当前时间: %s)", time.Unix(sc.ExpiresAt, 0).Format(time.RFC3339), now.Format(time.RFC3339))), errors.New("会话声明已过期")
 	}
 
+	// 5. 来源合法性缺省归一化：缺少 src/source 字段视为 unknown，在仲裁与校验阶段同等降级拒绝
+	if sc.Source == "" {
+		sc.Source = "unknown"
+	}
+
 	return sc, warnings, nil
 }
 

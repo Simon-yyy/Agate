@@ -73,7 +73,12 @@ func (a *CodexAdapter) Decode(eventName string, payload []byte) (NativeEvent, er
 		toolName := strings.ToLower(strings.TrimSpace(body.ToolName))
 		if toolName == "apply_patch" {
 			event.Action = NativeActionEdit
-			event.Targets = extractTargetsFromApplyPatch(body.ToolInput)
+			targets, parseErr := extractTargetsFromApplyPatchStrict(body.ToolInput)
+			if parseErr != nil {
+				event.ParseError = parseErr.Error()
+			} else {
+				event.Targets = targets
+			}
 		} else {
 			action, targets, command := classifyToolAction(body.ToolName, body.ToolInput)
 			event.Action = action
@@ -139,7 +144,10 @@ func (a *CodexAdapter) Encode(eventName string, decision NativeDecision) (stdout
 	case "PostToolUse":
 		resp := map[string]any{}
 		if decision.AdditionalContext != "" {
-			resp["additional_context"] = fmt.Sprintf("Agate 已为本次请求生成上下文。请先读取：%s", decision.AdditionalContext)
+			resp["hookSpecificOutput"] = map[string]any{
+				"hookEventName":     "PostToolUse",
+				"additionalContext": fmt.Sprintf("Agate 已为本次请求生成上下文。请先读取：%s", decision.AdditionalContext),
+			}
 		}
 		stdout, _ = json.Marshal(resp)
 
@@ -153,86 +161,266 @@ func (a *CodexAdapter) Encode(eventName string, decision NativeDecision) (stdout
 	return stdout, stderr, 0, nil
 }
 
-// extractTargetsFromApplyPatch 按 tool_input.command 与 patch/diff 核验新增、修改、移动、删除和多目标。
+const maxPatchScanTokenSize = 10 * 1024 * 1024
+
+func newPatchScanner(text string) *bufio.Scanner {
+	scanner := bufio.NewScanner(strings.NewReader(text))
+	scanner.Buffer(make([]byte, 64*1024), maxPatchScanTokenSize)
+	return scanner
+}
+
+func normalizePatchPath(p string) string {
+	cleaned := strings.TrimSpace(p)
+	if cleaned == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(cleaned))
+}
+
+// extractTargetsFromApplyPatch 兼容提取 apply_patch 涉及的所有目标文件路径。
 func extractTargetsFromApplyPatch(input map[string]any) []string {
-	if input == nil {
+	targets, err := extractTargetsFromApplyPatchStrict(input)
+	if err != nil {
 		return nil
-	}
-	var chunks []string
-	for _, k := range []string{"command", "patch", "diff", "content"} {
-		if v, ok := input[k]; ok {
-			chunks = append(chunks, fmt.Sprint(v))
-		}
-	}
-	seen := make(map[string]bool)
-	var targets []string
-	for _, chunk := range chunks {
-		for _, t := range extractTargetsFromPatch(chunk) {
-			if !seen[t] {
-				seen[t] = true
-				targets = append(targets, t)
-			}
-		}
-		// *** Add/Update/Delete/Move File 语法
-		scanner := bufio.NewScanner(strings.NewReader(chunk))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			var candidate string
-			switch {
-			case strings.HasPrefix(line, "*** Add File:"):
-				candidate = strings.TrimSpace(strings.TrimPrefix(line, "*** Add File:"))
-			case strings.HasPrefix(line, "*** Update File:"):
-				candidate = strings.TrimSpace(strings.TrimPrefix(line, "*** Update File:"))
-			case strings.HasPrefix(line, "*** Delete File:"):
-				candidate = strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File:"))
-			case strings.HasPrefix(line, "*** Move File:"):
-				rest := strings.TrimSpace(strings.TrimPrefix(line, "*** Move File:"))
-				parts := strings.Split(rest, " -> ")
-				if len(parts) == 2 {
-					for _, p := range parts {
-						p = strings.TrimSpace(p)
-						if p != "" && !seen[p] {
-							seen[p] = true
-							targets = append(targets, filepath.ToSlash(filepath.Clean(p)))
-						}
-					}
-					continue
-				}
-				candidate = rest
-			}
-			candidate = strings.TrimSpace(candidate)
-			if candidate != "" && !seen[candidate] {
-				seen[candidate] = true
-				targets = append(targets, filepath.ToSlash(filepath.Clean(candidate)))
-			}
-		}
 	}
 	return targets
 }
 
-// extractTargetsFromPatch 从 git diff / patch 文本中提取涉及的所有目标文件路径。
-func extractTargetsFromPatch(patchText string) []string {
-	var targets []string
-	seen := make(map[string]bool)
-	scanner := bufio.NewScanner(strings.NewReader(patchText))
-	for scanner.Scan() {
-		line := scanner.Text()
-		var candidate string
-		if strings.HasPrefix(line, "+++ b/") {
-			candidate = strings.TrimPrefix(line, "+++ b/")
-		} else if strings.HasPrefix(line, "--- a/") {
-			candidate = strings.TrimPrefix(line, "--- a/")
-		} else if strings.HasPrefix(line, "diff --git a/") {
-			parts := strings.Split(line, " b/")
-			if len(parts) == 2 {
-				candidate = parts[1]
+// extractTargetsFromApplyPatchStrict 按 Codex 上游 apply_patch 语法与 unified diff 严格解析全部源与目标路径。
+// 遇到 *** Move to: 重命名目标、未知指令、不完整补丁、扫描错误或无法提取目标时返回错误，拒绝整次编辑。
+func extractTargetsFromApplyPatchStrict(input map[string]any) ([]string, error) {
+	if input == nil {
+		return nil, fmt.Errorf("apply_patch 缺少 tool_input 参数，拒绝结构化编辑")
+	}
+	var chunks []string
+	for _, k := range []string{"command", "patch", "diff", "content", "input"} {
+		if v, ok := input[k]; ok {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" && s != "<nil>" {
+				chunks = append(chunks, fmt.Sprint(v))
 			}
 		}
-		candidate = strings.TrimSpace(candidate)
-		if candidate != "" && candidate != "/dev/null" && !seen[candidate] {
-			seen[candidate] = true
-			targets = append(targets, filepath.ToSlash(filepath.Clean(candidate)))
+	}
+	if len(chunks) == 0 {
+		return nil, fmt.Errorf("apply_patch 缺少补丁内容，拒绝结构化编辑")
+	}
+
+	seen := make(map[string]bool)
+	var targets []string
+	addTarget := func(raw string) {
+		norm := normalizePatchPath(raw)
+		if norm == "" || norm == "." || norm == "/dev/null" {
+			return
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			targets = append(targets, norm)
 		}
 	}
+
+	for _, chunk := range chunks {
+		// 仅在非 apply_patch 协议块上运行 unified diff 头配对检查，避免误将补丁正文中的 `---`/`+++` 行当作头信息
+		hasApplyHeader := strings.Contains(chunk, "*** Begin Patch") ||
+			strings.Contains(chunk, "*** Add File:") ||
+			strings.Contains(chunk, "*** Update File:") ||
+			strings.Contains(chunk, "*** Delete File:") ||
+			strings.Contains(chunk, "*** Move File:") ||
+			strings.Contains(chunk, "*** End Patch")
+		if !hasApplyHeader {
+			patchTargets, patchErr := extractTargetsFromPatchStrict(chunk)
+			if patchErr != nil {
+				return nil, patchErr
+			}
+			for _, t := range patchTargets {
+				addTarget(t)
+			}
+			continue
+		}
+
+		// Codex 上游 apply_patch 语法严格状态机解析
+		scanner := newPatchScanner(chunk)
+		openPatchBlocks := 0
+		sawBeginPatch := false
+		sawEndPatch := false
+		currentSection := "" // "", "add", "update", "delete", "move"
+		sawMoveToInSection := false
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if !strings.HasPrefix(line, "***") {
+				continue
+			}
+			switch {
+			case line == "*** Begin Patch":
+				if openPatchBlocks > 0 {
+					return nil, fmt.Errorf("apply_patch 出现嵌套或未闭合的 *** Begin Patch，拒绝结构化编辑")
+				}
+				openPatchBlocks++
+				sawBeginPatch = true
+				currentSection = ""
+				sawMoveToInSection = false
+			case line == "*** End Patch":
+				if openPatchBlocks == 0 {
+					return nil, fmt.Errorf("apply_patch 出现孤立的 *** End Patch（缺少 *** Begin Patch）")
+				}
+				openPatchBlocks--
+				sawEndPatch = true
+				currentSection = ""
+				sawMoveToInSection = false
+			case line == "*** End of File":
+				if openPatchBlocks == 0 || currentSection == "" {
+					return nil, fmt.Errorf("apply_patch *** End of File 必须位于 *** Begin Patch ... *** End Patch 块内的有效文件节中")
+				}
+			case strings.HasPrefix(line, "*** Add File:"):
+				p := strings.TrimSpace(strings.TrimPrefix(line, "*** Add File:"))
+				if p == "" {
+					return nil, fmt.Errorf("apply_patch 补丁头部缺少文件路径 (%q)", line)
+				}
+				addTarget(p)
+				currentSection = "add"
+				sawMoveToInSection = false
+			case strings.HasPrefix(line, "*** Update File:"):
+				p := strings.TrimSpace(strings.TrimPrefix(line, "*** Update File:"))
+				if p == "" {
+					return nil, fmt.Errorf("apply_patch 补丁头部缺少文件路径 (%q)", line)
+				}
+				addTarget(p)
+				currentSection = "update"
+				sawMoveToInSection = false
+			case strings.HasPrefix(line, "*** Delete File:"):
+				p := strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File:"))
+				if p == "" {
+					return nil, fmt.Errorf("apply_patch 补丁头部缺少文件路径 (%q)", line)
+				}
+				addTarget(p)
+				currentSection = "delete"
+				sawMoveToInSection = false
+			case strings.HasPrefix(line, "*** Move to:"):
+				if currentSection != "update" || sawMoveToInSection {
+					return nil, fmt.Errorf("apply_patch 出现非法位置的 *** Move to: 指令（仅允许紧随 *** Update File: 出现一次）")
+				}
+				p := strings.TrimSpace(strings.TrimPrefix(line, "*** Move to:"))
+				if p == "" {
+					return nil, fmt.Errorf("apply_patch *** Move to: 缺少目标路径")
+				}
+				addTarget(p)
+				sawMoveToInSection = true
+			case strings.HasPrefix(line, "*** Move File:"):
+				rest := strings.TrimSpace(strings.TrimPrefix(line, "*** Move File:"))
+				parts := strings.Split(rest, " -> ")
+				if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+					return nil, fmt.Errorf("apply_patch *** Move File: 格式不完整 (%q)", line)
+				}
+				addTarget(parts[0])
+				addTarget(parts[1])
+				currentSection = "move"
+				sawMoveToInSection = false
+			default:
+				return nil, fmt.Errorf("apply_patch 包含未识别的补丁指令 (%q)，拒绝放行", line)
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, fmt.Errorf("扫描 apply_patch 内容失败: %w", err)
+		}
+		if openPatchBlocks != 0 || (sawBeginPatch != sawEndPatch) {
+			return nil, fmt.Errorf("apply_patch 补丁不完整（缺少配对闭合的 *** Begin Patch / *** End Patch），拒绝结构化编辑")
+		}
+	}
+
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("apply_patch 未解析出任何合法目标路径，拒绝未知格式编辑")
+	}
+	return targets, nil
+}
+
+// extractTargetsFromPatch 从 git diff / patch 文本中提取涉及的所有目标文件路径。
+func extractTargetsFromPatch(patchText string) []string {
+	targets, err := extractTargetsFromPatchStrict(patchText)
+	if err != nil {
+		return nil
+	}
 	return targets
+}
+
+func extractTargetsFromPatchStrict(patchText string) ([]string, error) {
+	var targets []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		norm := normalizePatchPath(raw)
+		if norm != "" && norm != "." && norm != "/dev/null" && !seen[norm] {
+			seen[norm] = true
+			targets = append(targets, norm)
+		}
+	}
+
+	pendingRenameFrom := false
+	pendingCopyFrom := false
+	pendingMinusHeader := false
+
+	scanner := newPatchScanner(patchText)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "+++ b/"):
+			add(strings.TrimPrefix(line, "+++ b/"))
+			pendingMinusHeader = false
+		case line == "+++ /dev/null":
+			pendingMinusHeader = false
+		case strings.HasPrefix(line, "+++ "):
+			add(strings.TrimPrefix(line, "+++ "))
+			pendingMinusHeader = false
+		case strings.HasPrefix(line, "--- a/"):
+			if pendingMinusHeader {
+				return nil, fmt.Errorf("unified diff 出现连续未闭合的 --- 头部")
+			}
+			add(strings.TrimPrefix(line, "--- a/"))
+			pendingMinusHeader = true
+		case line == "--- /dev/null":
+			if pendingMinusHeader {
+				return nil, fmt.Errorf("unified diff 出现连续未闭合的 --- 头部")
+			}
+			pendingMinusHeader = true
+		case strings.HasPrefix(line, "rename from "):
+			if pendingRenameFrom {
+				return nil, fmt.Errorf("unified diff rename from 缺少配对的 rename to")
+			}
+			add(strings.TrimPrefix(line, "rename from "))
+			pendingRenameFrom = true
+		case strings.HasPrefix(line, "rename to "):
+			if !pendingRenameFrom {
+				return nil, fmt.Errorf("unified diff 出现孤立的 rename to（缺少 rename from）")
+			}
+			add(strings.TrimPrefix(line, "rename to "))
+			pendingRenameFrom = false
+		case strings.HasPrefix(line, "copy from "):
+			if pendingCopyFrom {
+				return nil, fmt.Errorf("unified diff copy from 缺少配对的 copy to")
+			}
+			add(strings.TrimPrefix(line, "copy from "))
+			pendingCopyFrom = true
+		case strings.HasPrefix(line, "copy to "):
+			if !pendingCopyFrom {
+				return nil, fmt.Errorf("unified diff 出现孤立的 copy to（缺少 copy from）")
+			}
+			add(strings.TrimPrefix(line, "copy to "))
+			pendingCopyFrom = false
+		case strings.HasPrefix(line, "diff --git a/"):
+			if pendingRenameFrom || pendingCopyFrom || pendingMinusHeader {
+				return nil, fmt.Errorf("unified diff 文件头不完整，存在未配对的变更声明")
+			}
+			rest := strings.TrimPrefix(line, "diff --git a/")
+			if idx := strings.Index(rest, " b/"); idx >= 0 {
+				add(rest[:idx])
+				add(rest[idx+len(" b/"):])
+			} else {
+				return nil, fmt.Errorf("diff --git 头格式不完整 (%q)", line)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("扫描补丁 diff 失败: %w", err)
+	}
+	if pendingRenameFrom || pendingCopyFrom || pendingMinusHeader {
+		return nil, fmt.Errorf("unified diff 头部不完整或已截断，拒绝结构化编辑")
+	}
+	return targets, nil
 }

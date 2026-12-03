@@ -1,6 +1,9 @@
 stages:
   - verify
 
+variables:
+  GIT_DEPTH: "0"
+
 agate-verify:
   stage: verify
   image: golang:1.21

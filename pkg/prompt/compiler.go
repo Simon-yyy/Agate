@@ -1,7 +1,6 @@
 package prompt
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -26,12 +25,13 @@ const (
 
 // CompileOptions 提示词编译输入参数
 type CompileOptions struct {
-	RootDir     string   // 仓库根目录，为空时自动向上寻径
-	Instruction string   // 用户输入的自然语言指令
-	Scopes      []string // 显式指定或纠偏的目标文件/模块路径（优先于自动探测）
-	IgnoreDirty bool     // 是否忽略 Git 活跃脏文件兜底关联（防无关脏文件干扰）
-	JSONOutput  bool     // 是否输出 JSON 格式
-	HookMode    bool     // 是否为 IDE Hook 模式
+	RootDir        string   // 仓库根目录，为空时自动向上寻径
+	Instruction    string   // 用户输入的自然语言指令
+	Scopes         []string // 显式指定或纠偏的目标文件/模块路径（优先于自动探测）
+	IgnoreDirty    bool     // 是否忽略 Git 活跃脏文件兜底关联（防无关脏文件干扰）
+	JSONOutput     bool     // 是否输出 JSON 格式
+	HookMode       bool     // 是否为 IDE Hook 模式
+	ConfirmedFiles []string // 原生确认轮带出的已授权精确写入范围
 }
 
 // CompileResult 提示词编译结果模型
@@ -41,6 +41,7 @@ type CompileResult struct {
 	TargetDescription string   `json:"target_description"`
 	ExplicitScopes    []string `json:"explicit_scopes,omitempty"`
 	IgnoreDirty       bool     `json:"ignore_dirty,omitempty"`
+	ConfirmedFiles    []string `json:"confirmed_files,omitempty"`
 	MatchedModules    []string `json:"matched_modules,omitempty"`
 	MatchedFiles      []string `json:"matched_files,omitempty"`
 	GitBranch         string   `json:"git_branch,omitempty"`
@@ -80,6 +81,7 @@ func CompilePrompt(opts CompileOptions) (*CompileResult, error) {
 	res := &CompileResult{
 		RawInstruction: instruction,
 		IgnoreDirty:    opts.IgnoreDirty,
+		ConfirmedFiles: append([]string(nil), opts.ConfirmedFiles...),
 		MatchedModules: make([]string, 0),
 		MatchedFiles:   make([]string, 0),
 		DirtyFiles:     make([]string, 0),
@@ -191,20 +193,23 @@ func collectGitSnapshot(root string) (string, string, []string, int) {
 	branch, commit, _ := git.GetGitMetadata(root)
 
 	var dirty []string
-	cmd := exec.Command("git", "status", "--porcelain")
+	cmd := exec.Command("git", "--no-optional-locks", "status", "--porcelain", "-z")
 	cmd.Dir = root
-	if out, err := cmd.Output(); err == nil {
-		scanner := bufio.NewScanner(bytes.NewReader(out))
-		for scanner.Scan() {
-			rawLine := scanner.Text()
-			if len(rawLine) < 4 {
+	if out, err := cmd.Output(); err == nil && len(out) > 0 {
+		tokens := bytes.Split(out, []byte{0})
+		for i := 0; i < len(tokens); i++ {
+			rec := tokens[i]
+			if len(rec) < 4 {
 				continue
 			}
-			filePath := strings.TrimSpace(rawLine[3:])
-			if idx := strings.Index(filePath, " -> "); idx != -1 {
-				filePath = filePath[idx+4:]
+			x, y := rec[0], rec[1]
+			filePath := string(rec[3:])
+			if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+				// porcelain -z 下重命名/复制在当前记录之后附带原路径 token，消费跳过
+				if i+1 < len(tokens) {
+					i++
+				}
 			}
-			filePath = strings.Trim(filePath, "\"")
 			if filePath != "" {
 				dirty = append(dirty, filepath.ToSlash(filePath))
 			}
@@ -753,7 +758,16 @@ func buildCompiledPrompt(res *CompileResult, hookMode bool) string {
 	sb.WriteString("2. **纠偏禁止抢跑**：当人类用户回复修正意见（而非单纯确认“执行”）时，**严禁边改方案边直接修改业务代码**！你必须先调用 `agate prompt \"<指令>\" -s <修正目标路径> [--no-dirty]`（或根据用户修正项更新上下文），重新输出修正后的 `agate-intent` 块与 `[Plan]`，再次等待用户明确回复“执行”后方可落盘。\n")
 	sb.WriteString("3. **闭环交付**：代码落盘后必须在终端运行 `agate verify` 获取 [PASS] 物证交付。\n")
 
+	if len(res.ConfirmedFiles) > 0 {
+		sb.WriteString("\n### 本轮已确认授权写入范围\n")
+		sb.WriteString("用户已回复确认「执行」，结构化编辑仅限以下精确仓库相对路径：\n")
+		for _, f := range res.ConfirmedFiles {
+			sb.WriteString(fmt.Sprintf("- `%s`\n", f))
+		}
+	}
+
 	if hookMode {
+		sb.WriteString("\n" + NativePlanFormatGuide() + "\n")
 		sb.WriteString("<!-- agate:prompt-guard:end -->\n")
 	}
 

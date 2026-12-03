@@ -152,9 +152,18 @@ func isExactAgateCommand(entry map[string]any, expectedCommand string) bool {
 	return entryCommand(entry) == strings.TrimSpace(expectedCommand)
 }
 
-func isMarkedAgateEntry(entry map[string]any, expectedCommand string) bool {
+func hasAgateManagedSignature(host agent.Kind, eventName string, entry map[string]any) bool {
 	marked, _ := entry[agateManagedKey].(bool)
-	return marked && isExactAgateCommand(entry, expectedCommand)
+	if !marked {
+		return false
+	}
+	cmd := entryCommand(entry)
+	suffix := " prompt --hook --host " + string(host) + " --event " + eventName
+	return strings.HasSuffix(cmd, suffix)
+}
+
+func isMarkedAgateEntry(host agent.Kind, eventName string, entry map[string]any) bool {
+	return hasAgateManagedSignature(host, eventName, entry)
 }
 
 func entryCommand(entry map[string]any) string {
@@ -179,7 +188,7 @@ func newAgateEntry(command string, preserveFailClosed any) map[string]any {
 }
 
 // mergeNativeHookConfig 按宿主结构合并已有 JSON：保留用户条目、未知字段、启停属性与顺序。
-func mergeNativeHookConfig(existing []byte, desiredEvents map[string]string, withVersion bool) ([]byte, error) {
+func mergeNativeHookConfig(host agent.Kind, existing []byte, desiredEvents map[string]string, withVersion bool) ([]byte, error) {
 	var root map[string]any
 	if len(bytes.TrimSpace(existing)) == 0 {
 		root = map[string]any{}
@@ -227,7 +236,7 @@ func mergeNativeHookConfig(existing []byte, desiredEvents map[string]string, wit
 				newList = append(newList, item)
 				continue
 			}
-			if isExactAgateCommand(entry, command) {
+			if isExactAgateCommand(entry, command) || hasAgateManagedSignature(host, eventName, entry) {
 				agateCount++
 				if agateCount > 1 {
 					return nil, fmt.Errorf("事件 %s 存在多条归属不明的 Agate Hook 条目", eventName)
@@ -324,7 +333,7 @@ func mergeAntigravityDirectEvent(group map[string]any, eventName, command string
 		}
 		list = arr
 	}
-	rewritten, count, err := rewriteManagedCommands(list, eventName, command, func() map[string]any {
+	rewritten, count, err := rewriteManagedCommands(agent.Antigravity, list, eventName, command, func() map[string]any {
 		return newAntigravityCommand(command)
 	})
 	if err != nil {
@@ -356,7 +365,7 @@ func mergeAntigravityToolEvent(group map[string]any, eventName, command string) 
 		if !ok {
 			continue
 		}
-		rewritten, count, err := rewriteManagedCommands(hooks, eventName, command, func() map[string]any {
+		rewritten, count, err := rewriteManagedCommands(agent.Antigravity, hooks, eventName, command, func() map[string]any {
 			return newAntigravityCommand(command)
 		})
 		if err != nil {
@@ -379,7 +388,7 @@ func mergeAntigravityToolEvent(group map[string]any, eventName, command string) 
 	return nil
 }
 
-func rewriteManagedCommands(list []any, eventName, command string, fresh func() map[string]any) ([]any, int, error) {
+func rewriteManagedCommands(host agent.Kind, list []any, eventName, command string, fresh func() map[string]any) ([]any, int, error) {
 	count := 0
 	newList := make([]any, 0, len(list))
 	for _, item := range list {
@@ -388,7 +397,7 @@ func rewriteManagedCommands(list []any, eventName, command string, fresh func() 
 			newList = append(newList, item)
 			continue
 		}
-		if isExactAgateCommand(entry, command) {
+		if isExactAgateCommand(entry, command) || hasAgateManagedSignature(host, eventName, entry) {
 			count++
 			if count > 1 {
 				return nil, count, fmt.Errorf("事件 %s 存在多条归属不明的 Agate Hook 条目", eventName)
@@ -410,7 +419,7 @@ func antigravityConfigHasManagedEntry(root map[string]any, events map[string]str
 	if group == nil {
 		return false, nil
 	}
-	for eventName, expected := range events {
+	for eventName := range events {
 		raw, ok := group[eventName]
 		if !ok || raw == nil {
 			continue
@@ -429,36 +438,37 @@ func antigravityConfigHasManagedEntry(root map[string]any, events map[string]str
 				if !ok {
 					continue
 				}
-				if commandListHasManaged(hooks, expected) {
+				if commandListHasManaged(agent.Antigravity, eventName, hooks) {
 					return true, nil
 				}
 			}
 			continue
 		}
 		arr, ok := raw.([]any)
-		if ok && commandListHasManaged(arr, expected) {
+		if ok && commandListHasManaged(agent.Antigravity, eventName, arr) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func commandListHasManaged(list []any, expected string) bool {
+func commandListHasManaged(host agent.Kind, eventName string, list []any) bool {
 	for _, item := range list {
 		entry, ok := item.(map[string]any)
-		if ok && isMarkedAgateEntry(entry, expected) {
+		if ok && isMarkedAgateEntry(host, eventName, entry) {
 			return true
 		}
 	}
 	return false
 }
 
-func rollbackAntigravityHooks(rootObj map[string]any, events map[string]string) error {
+func rollbackAntigravityHooks(rootObj map[string]any, events map[string]string) (int, error) {
 	group, _ := rootObj[antigravityHookGroup].(map[string]any)
 	if group == nil {
-		return fmt.Errorf("当前文件缺少 agate 分组，拒绝回退")
+		return 0, fmt.Errorf("当前文件缺少 agate 分组，拒绝回退")
 	}
-	for eventName, expected := range events {
+	removed := 0
+	for eventName := range events {
 		raw, ok := group[eventName]
 		if !ok || raw == nil {
 			continue
@@ -466,7 +476,7 @@ func rollbackAntigravityHooks(rootObj map[string]any, events map[string]string) 
 		if isAntigravityToolEvent(eventName) {
 			groups, ok := raw.([]any)
 			if !ok {
-				return fmt.Errorf("事件 %s 列表类型异常", eventName)
+				return removed, fmt.Errorf("事件 %s 列表类型异常", eventName)
 			}
 			keptGroups := make([]any, 0, len(groups))
 			for _, item := range groups {
@@ -480,7 +490,8 @@ func rollbackAntigravityHooks(rootObj map[string]any, events map[string]string) 
 					keptGroups = append(keptGroups, bucket)
 					continue
 				}
-				kept := stripMarkedCommands(hooks, expected)
+				kept, count := stripMarkedCommands(agent.Antigravity, eventName, hooks)
+				removed += count
 				if len(kept) == 0 {
 					continue
 				}
@@ -496,28 +507,31 @@ func rollbackAntigravityHooks(rootObj map[string]any, events map[string]string) 
 		}
 		arr, ok := raw.([]any)
 		if !ok {
-			return fmt.Errorf("事件 %s 列表类型异常", eventName)
+			return removed, fmt.Errorf("事件 %s 列表类型异常", eventName)
 		}
-		kept := stripMarkedCommands(arr, expected)
+		kept, count := stripMarkedCommands(agent.Antigravity, eventName, arr)
+		removed += count
 		if len(kept) == 0 {
 			delete(group, eventName)
 		} else {
 			group[eventName] = kept
 		}
 	}
-	return nil
+	return removed, nil
 }
 
-func stripMarkedCommands(list []any, expected string) []any {
+func stripMarkedCommands(host agent.Kind, eventName string, list []any) ([]any, int) {
 	kept := make([]any, 0, len(list))
+	removed := 0
 	for _, item := range list {
 		entry, ok := item.(map[string]any)
-		if ok && isMarkedAgateEntry(entry, expected) {
+		if ok && isMarkedAgateEntry(host, eventName, entry) {
+			removed++
 			continue
 		}
 		kept = append(kept, item)
 	}
-	return kept
+	return kept, removed
 }
 
 // PlanNativeHooks 生成指定宿主的原生 Hook 装配计划。
@@ -585,6 +599,9 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 	info, statErr := os.Lstat(fullPath)
 	existing := statErr == nil
 	if existing && info.Mode()&os.ModeSymlink != 0 {
+		if mode == agent.NativeModeRequire {
+			return nil, fmt.Errorf("Hook 配置为符号链接，拒绝写入 (--native-hooks=require)")
+		}
 		return &NativeHookPlan{
 			Target:   target,
 			Path:     fullPath,
@@ -608,9 +625,12 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 	if target == agent.Antigravity {
 		merged, mergeErr = mergeAntigravityHookConfig(existingBytes, events)
 	} else {
-		merged, mergeErr = mergeNativeHookConfig(existingBytes, events, withVersion)
+		merged, mergeErr = mergeNativeHookConfig(target, existingBytes, events, withVersion)
 	}
 	if mergeErr != nil {
+		if mode == agent.NativeModeRequire {
+			return nil, fmt.Errorf("合并 %s Hook 配置失败: %w (--native-hooks=require)", target, mergeErr)
+		}
 		return &NativeHookPlan{
 			Target:   target,
 			Path:     fullPath,
@@ -626,13 +646,17 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 		return nil, trackErr
 	}
 	if inv.Diverged && tracked {
+		reason := "PATH 上的 agate 与当前程序不是同一文件，拒绝把本机绝对路径写入已跟踪的 Hook 配置"
+		if mode == agent.NativeModeRequire {
+			return nil, fmt.Errorf("%s (--native-hooks=require)", reason)
+		}
 		return &NativeHookPlan{
 			Target:   target,
 			Path:     fullPath,
 			Existing: existing,
 			Tracked:  true,
 			Skipped:  true,
-			Reason:   "PATH 上的 agate 与当前程序不是同一文件，拒绝把本机绝对路径写入已跟踪的 Hook 配置",
+			Reason:   reason,
 		}, nil
 	}
 	if inv.Diverged {
@@ -644,9 +668,12 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 		if target == agent.Antigravity {
 			merged, mergeErr = mergeAntigravityHookConfig(existingBytes, events)
 		} else {
-			merged, mergeErr = mergeNativeHookConfig(existingBytes, events, withVersion)
+			merged, mergeErr = mergeNativeHookConfig(target, existingBytes, events, withVersion)
 		}
 		if mergeErr != nil {
+			if mode == agent.NativeModeRequire {
+				return nil, fmt.Errorf("合并 %s Hook 配置失败: %w (--native-hooks=require)", target, mergeErr)
+			}
 			return &NativeHookPlan{
 				Target:   target,
 				Path:     fullPath,
@@ -658,6 +685,10 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 		}
 	}
 	if tracked && !allowTracked {
+		reason := "Hook 配置已被 Git 跟踪，需 --allow-tracked 才可更新受管条目"
+		if mode == agent.NativeModeRequire {
+			return nil, fmt.Errorf("%s (--native-hooks=require)", reason)
+		}
 		return &NativeHookPlan{
 			Target:   target,
 			Path:     fullPath,
@@ -666,7 +697,7 @@ func PlanNativeHooksWithOptions(root string, target agent.Kind, rt agent.NativeR
 			Tracked:  true,
 			Conflict: true,
 			Skipped:  true,
-			Reason:   "Hook 配置已被 Git 跟踪，需 --allow-tracked 才可更新受管条目",
+			Reason:   reason,
 		}, nil
 	}
 
@@ -746,7 +777,7 @@ func hookFileHasManagedEntry(host agent.Kind, data []byte, events map[string]str
 	if hooks == nil {
 		return false, nil
 	}
-	for eventName, expected := range events {
+	for eventName := range events {
 		raw, ok := hooks[eventName]
 		if !ok || raw == nil {
 			continue
@@ -757,7 +788,7 @@ func hookFileHasManagedEntry(host agent.Kind, data []byte, events map[string]str
 		}
 		for _, item := range arr {
 			entry, ok := item.(map[string]any)
-			if ok && isMarkedAgateEntry(entry, expected) {
+			if ok && isMarkedAgateEntry(host, eventName, entry) {
 				return true, nil
 			}
 		}
@@ -809,38 +840,49 @@ func ListNativeHookStatus(root string) ([]NativeHookStatus, error) {
 
 // RollbackNativeHooks 回退指定宿主的 Agate Hook 条目，保留用户后来添加的条目。
 func RollbackNativeHooks(root string, host agent.Kind) error {
+	_, err := RollbackNativeHooksCount(root, host)
+	return err
+}
+
+// RollbackNativeHooksCount 回退指定宿主的 Agate Hook 条目并返回实际移除条目数量。
+func RollbackNativeHooksCount(root string, host agent.Kind) (int, error) {
 	if !isVerifiedNativeHookHost(host) {
-		return fmt.Errorf("宿主 %s 协议未核对，无法回退", host)
+		return 0, fmt.Errorf("宿主 %s 协议未核对，无法回退", host)
 	}
 	rel, events, withVersion, err := desiredHookEvents(host, currentHookPrefix())
 	if err != nil {
-		return err
+		return 0, err
 	}
 	fullPath := filepath.Join(root, rel)
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
-		return fmt.Errorf("读取当前 Hook 配置失败: %w", err)
+		return 0, fmt.Errorf("读取当前 Hook 配置失败: %w", err)
 	}
 
 	var rootObj map[string]any
 	if err := json.Unmarshal(data, &rootObj); err != nil {
-		return fmt.Errorf("当前 Hook JSON 非法: %w", err)
+		return 0, fmt.Errorf("当前 Hook JSON 非法: %w", err)
 	}
 	if host == agent.Antigravity {
-		if err := rollbackAntigravityHooks(rootObj, events); err != nil {
-			return err
+		removed, err := rollbackAntigravityHooks(rootObj, events)
+		if err != nil {
+			return 0, err
+		}
+		if removed == 0 {
+			return 0, nil
 		}
 		out, err := json.MarshalIndent(rootObj, "", "  ")
 		if err != nil {
-			return err
+			return 0, err
 		}
-		return harness.WriteFileAtomic(fullPath, out, 0o644)
+		return removed, harness.WriteFileAtomic(fullPath, out, 0o644)
 	}
 	hooks, _ := rootObj["hooks"].(map[string]any)
 	if hooks == nil {
-		return fmt.Errorf("当前文件缺少 hooks 字段，拒绝回退")
+		return 0, fmt.Errorf("当前文件缺少 hooks 字段，拒绝回退")
 	}
 
+	removed := 0
 	for eventName := range events {
 		rawList, ok := hooks[eventName]
 		if !ok {
@@ -848,7 +890,7 @@ func RollbackNativeHooks(root string, host agent.Kind) error {
 		}
 		arr, ok := rawList.([]any)
 		if !ok {
-			return fmt.Errorf("事件 %s 列表类型异常", eventName)
+			return 0, fmt.Errorf("事件 %s 列表类型异常", eventName)
 		}
 		kept := make([]any, 0, len(arr))
 		for _, item := range arr {
@@ -857,8 +899,8 @@ func RollbackNativeHooks(root string, host agent.Kind) error {
 				kept = append(kept, item)
 				continue
 			}
-			expected := events[eventName]
-			if isMarkedAgateEntry(entry, expected) {
+			if isMarkedAgateEntry(host, eventName, entry) {
+				removed++
 				continue
 			}
 			kept = append(kept, entry)
@@ -869,6 +911,9 @@ func RollbackNativeHooks(root string, host agent.Kind) error {
 			hooks[eventName] = kept
 		}
 	}
+	if removed == 0 {
+		return 0, nil
+	}
 	if withVersion {
 		if _, ok := rootObj["version"]; !ok {
 			rootObj["version"] = 1
@@ -876,7 +921,7 @@ func RollbackNativeHooks(root string, host agent.Kind) error {
 	}
 	out, err := json.MarshalIndent(rootObj, "", "  ")
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return harness.WriteFileAtomic(fullPath, out, 0o644)
+	return removed, harness.WriteFileAtomic(fullPath, out, 0o644)
 }

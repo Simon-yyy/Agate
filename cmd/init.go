@@ -25,7 +25,7 @@ func newInitCommand() *cobra.Command {
 // newInitCommandWithInspector 注入祖先进程采集器。生产入口传入 nil，使用平台默认采集。
 func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Command {
 	var targets []string
-	var noHook, dryRun, allowTracked bool
+	var noHook, dryRun, allowTracked, noGit bool
 	var nativeHooksMode string
 	command := &cobra.Command{
 		Use:   "init",
@@ -34,13 +34,14 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 - 解析内置工具及 .agate/config.toml 中声明的 Markdown 工具档案；
 - 展示规则分发计划、已有入口和可能的重叠读取；
 - 通过受管区块保留用户内容，已跟踪文件需要 --allow-tracked；
-- 生成地图、任务看板并按项目策略安装 Git 门禁。
+- 生成地图、任务看板；目录还不是 Git 仓库时执行 git init，再按项目策略安装 Git 门禁。
+- 家目录和文件系统根目录不自动建库。--no-git 跳过建库；目录已是仓库时仍写入排除并安装门禁。
 --dry-run 只预览，不生成文件、不修改 Git 配置。规则落盘不表示客户端已加载。`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			defer func() {
 				targets = nil
-				noHook, dryRun, allowTracked = false, false, false
+				noHook, dryRun, allowTracked, noGit = false, false, false, false
 				nativeHooksMode = "auto"
 			}()
 			origPwd, err := os.Getwd()
@@ -50,6 +51,9 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			pwd := origPwd
 			if repoRoot, err := git.GetRepoRoot(pwd); err == nil && repoRoot != "" {
 				pwd = repoRoot
+			}
+			if physPwd, physErr := git.ResolvePhysicalDir(pwd); physErr == nil && physPwd != "" {
+				pwd = physPwd
 			}
 			if pwd != origPwd {
 				if err := os.Chdir(pwd); err == nil {
@@ -177,6 +181,9 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 					return fmt.Errorf("原生 Hook 计划存在冲突，规则与 Hook 均未写入；请处理冲突后重试")
 				}
 				if hp.Skipped {
+					if nativeMode == agentinfo.NativeModeRequire {
+						return fmt.Errorf("原生 Hook 安装要求未满足 (%s): %s", hp.Target, hp.Reason)
+					}
 					if hp.Reason != "" {
 						cmd.Printf("[原生 Hook 跳过] %s: %s\n", hp.Target, hp.Reason)
 					}
@@ -189,8 +196,20 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 				for _, hp := range hookPlans {
 					cmd.Printf("[原生 Hook 预览] 将为 %s 合并写入配置文件: %s\n", hp.Target, hp.Path)
 				}
+				if !noGit {
+					if reason := git.AutoGitInitBlockReason(pwd); reason != "" {
+						cmd.Printf("[预览] %s\n", reason)
+					} else if _, repoErr := git.GetGitCommonDir(pwd); repoErr != nil {
+						cmd.Println("[预览] 当前目录不是 Git 仓库，将执行 git init")
+					}
+				}
 				cmd.Println("[预览完成] 未写入规则、地图或 Git 配置")
 				return nil
+			}
+			if !noGit {
+				if reason := git.AutoGitInitBlockReason(pwd); reason != "" {
+					return fmt.Errorf("%s", reason)
+				}
 			}
 			if err := plan.Apply(); err != nil {
 				return err
@@ -220,6 +239,15 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 				}
 				if created {
 					cmd.Printf("[+] 已生成 %s\n", step.name)
+				}
+			}
+			if !noGit {
+				created, err := git.EnsureRepository(pwd)
+				if err != nil {
+					return fmt.Errorf("规则和地图已写入，但 Git 仓库未就绪: %w", err)
+				}
+				if created {
+					cmd.Println("[+] 已初始化 Git 仓库")
 				}
 			}
 			if git.IsGitRepo() {
@@ -252,6 +280,7 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 	}
 	command.Flags().StringSliceVarP(&targets, "targets", "t", nil, "目标工具名称或 all；未知工具先在项目配置声明档案")
 	command.Flags().BoolVar(&noHook, "no-hook", false, "跳过本地 Git 门禁安装")
+	command.Flags().BoolVar(&noGit, "no-git", false, "不初始化 Git 仓库；目录已是仓库时仍写入排除并安装门禁")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "只读预览分发计划与并存诊断")
 	command.Flags().BoolVar(&allowTracked, "allow-tracked", false, "明确允许更新计划中的 Git 已跟踪规则文件")
 	command.Flags().StringVar(&nativeHooksMode, "native-hooks", "auto", "原生 Hook 装配模式：auto|off|require")

@@ -687,6 +687,12 @@ func TestViolationLineContentIsMasked(t *testing.T) {
 
 	dirtyCode := "package main\nfunc init() {\n\tapiKey := \"sk-live-secret999\"; breakpoint()\n\tpassword := \"myPass123\"; p := \"C:\\\\Users\\\\Admin\\\\secret.txt\"\n\tsecret := \"topSecret\" // ... 保持原有逻辑不变\n}\n"
 	_ = os.WriteFile(filepath.Join(tempDir, "secret.go"), []byte(dirtyCode), 0644)
+	gitInit := exec.Command("git", "init")
+	gitInit.Dir = tempDir
+	_ = gitInit.Run()
+	gitAdd := exec.Command("git", "add", "secret.go")
+	gitAdd.Dir = tempDir
+	_ = gitAdd.Run()
 
 	res := RunPreflightAudit(tempDir)
 	if len(res.Violations) < 3 {
@@ -728,6 +734,8 @@ func TestEnvWildcardAndAgateBakAndStagedVendor(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tempDir, ".env.sample"), []byte("DB_PASS=sample"), 0644)
 	_ = os.WriteFile(filepath.Join(tempDir, ".env.template"), []byte("DB_PASS=template"), 0644)
 	_ = os.WriteFile(filepath.Join(tempDir, "pre-commit.agate.bak"), []byte("#!/bin/sh"), 0644)
+	_ = os.MkdirAll(filepath.Join(tempDir, "vendor", "github.com", "foo", "bar"), 0755)
+	_ = os.WriteFile(filepath.Join(tempDir, "vendor", "github.com", "foo", "bar", "lib.go"), []byte("package bar\n"), 0644)
 
 	res := RunPreflightAudit(tempDir)
 	files := make(map[string]string)
@@ -745,6 +753,10 @@ func TestEnvWildcardAndAgateBakAndStagedVendor(t *testing.T) {
 			t.Errorf("安全的环境模板文件 %s 不应被拦截", safeEnv)
 		}
 	}
+
+	gitAdd := exec.Command("git", "add", ".env.production", ".env.example", "pre-commit.agate.bak", "vendor/github.com/foo/bar/lib.go")
+	gitAdd.Dir = tempDir
+	_ = gitAdd.Run()
 
 	stagedRes := RunStagedAudit(tempDir, []string{
 		".env.production",
@@ -771,7 +783,11 @@ func TestEnvWildcardAndAgateBakAndStagedVendor(t *testing.T) {
 }
 
 func TestProjectConfigGuardPoliciesEffective(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir, err := os.MkdirTemp("", "agate-guard-policy-*")
+	if err != nil {
+		t.Fatalf("创建临时目录失败: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
 	gitInit := exec.Command("git", "init")
 	gitInit.Dir = tempDir
 	if err := gitInit.Run(); err != nil {
@@ -790,6 +806,11 @@ func TestProjectConfigGuardPoliciesEffective(t *testing.T) {
 	twoMBData := make([]byte, 2*1024*1024)
 	if err := os.WriteFile(filepath.Join(tempDir, "dataset.dat"), twoMBData, 0644); err != nil {
 		t.Fatal(err)
+	}
+	gitAdd := exec.Command("git", "add", "app.go", "dataset.dat")
+	gitAdd.Dir = tempDir
+	if err := gitAdd.Run(); err != nil {
+		t.Fatalf("git add 失败: %v", err)
 	}
 
 	// 场景 1: large_file_mb = 1, todo = "error", absolute_path = "warning"

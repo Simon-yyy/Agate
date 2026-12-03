@@ -58,7 +58,8 @@ if "%HAS_GO%"=="1" (
     )
     if exist "%TEMP%\agate_verify_test.exe" del /f /q "%TEMP%\agate_verify_test.exe"
 ) else (
-    echo 提示: 未检测到 Go 编译器，跳过单测调度，静态结构完整
+    echo [SKIP:NO_TOOLCHAIN] 未检测到 Go 编译器，跳过单元测试与主程序构建校验，静态结构完整
+    exit /b 3
 )
 
 echo [PASS] 本地交付物校验通过，结构完备

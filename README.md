@@ -30,18 +30,18 @@
 
 | 命令 / 模块 | 核心功能 | 解决痛点 | 运作机制 |
 | :--- | :--- | :--- | :--- |
-| **`agate init`** | 一键工程护栏挂载 | 消除配置分裂，规范项目基线 | 先生成只读规则分发计划（支持 `--dry-run` 预览与 `--allow-tracked` 跟踪保护），按受管区块合并规约至各 Agent，初始化双地图骨架（`MAP.md` + `contexts/context.md`）与本地 Git 双重门禁。 |
+| **`agate init`** | 一键工程护栏挂载 | 消除配置分裂，规范项目基线 | 先生成只读规则分发计划（支持 `--dry-run` 预览、`--allow-tracked` 跟踪保护与 `--native-hooks=auto\|off\|require` 原生装配），按受管区块合并规约至各 Agent，初始化双地图骨架（`MAP.md` + `contexts/context.md`）。目录还不是 Git 仓库时先穿透符号链接/目录联接校验受保护路径再执行 `git init`，最后挂本地 Git 双重门禁。家目录、文件系统根目录和 `--no-git` 不建仓库。 |
 | **`agate profile`** | 开放式工具档案扩展 | 免改源码兼容任意新兴 AI 编程工具 | 提供 `list` 与 `add <name>`，支持声明 `markdown`、`frontmatter-md`（`.mdc`）与 `pointer` 三大渲染范式及 `env_keys` / `term_programs` 环境指纹，支持个人全局、团队项目与本机私有三层落盘。 |
 | **`agate detect`** | 多源环境与身份指纹诊断 | 消除远程开发与多工具并存下的身份误判 | 解耦宿主编辑器（Editor）与执行 Agent（Runner），综合环境变量、远程白名单路径（`/.cursor-server/`）、跨平台受限祖先进程链（Windows 8 层 ToolHelp 进程快照/Linux 4 层 `/proc`，精确匹配已确认的本地编辑器如 `Cursor.exe`、`Code.exe`）与 `AGATE_SESSION_CONTEXT` 安全信封输出三态诊断（支持 `--explain` 与 `--json`）。 |
-| **`agate prompt`** | 提示词物理锚定与双轨编译器 | 解决口语化指令目标失准与过度扩写 | 自动融合 Git 活跃现场、`MAP.md` 架构切片、`TASK.md` 断点与 `MEMORY.md` 准入卡片，区分三级锚定置信度（`explicit`/`inferred_dirty`/`unresolved`），支持 `-s` 显式目标纠偏、`--no-dirty` 隔离脏文件、`--host`/`--event` 宿主原生 Hook 接入及 `--set-diagnosis` 受校验诊断状态闭环。 |
-| **`agate workspace`** | 多工具独立窗口视图 | 消除同仓多工具规则并存干扰与串味 | 提供 `plan/apply/restore/open`（支持 `-t` 逗号分隔多目标），在 `.ai-memory/workspaces/<target>.code-workspace` 生成窗口级规则过滤视图，零侵入团队 `.vscode/settings.json`。 |
-| **`agate isolate`** | Git 私有隔离治理 | 杜绝 AI 私有状态污染团队仓库 | 基于原生 `.git/info/exclude` 隐形屏蔽 17 项 AI 缓存、草稿与私有配置（包含 `.env*` 与 `*.agate.bak`），不修改公共 `.gitignore`，团队零感知。 |
-| **`agate verify`** | 闭环自检物证交付 | 杜绝伪交付与无效死循环试错 | **阶段 0** 静态扫描（拦截密钥、大文件、未完工占位符等 7 大红线，支持 `--staged` 暂存区定向审查）+ **阶段 1** 优先调度自检脚本或测试套件，输出绿色 `[PASS]` 物证，连续失败触发**两振硬熔断**。 |
-| **`agate task`** | 跨 Agent / 多角色任务接力 | 跨工具任务脱节、多会话串味与冲突 | 提供 `status/claim/handover/resume/done` 全流程状态机驱动，支持 `--role dev|test|ops` 多角色协同、独立会话角色卡、多会话租约互斥锁、代码快照一致性核验与接力四要素结构化传承。 |
-| **`agate export / view`** | HTML 审查物证报告 | 异步代码复盘与人类直观核验 | 将任务看板、Git Diff 对比、已脱敏安全审计与测试物证一键编译为零网络外链依赖的自包含单文件 HTML 凭单，支持系统默认浏览器安全秒级预览。 |
+| **`agate prompt`** | 提示词物理锚定与双轨编译器 | 解决口语化指令目标失准与过度扩写 | 自动融合 Git 活跃现场、`MAP.md` 架构切片、`TASK.md` 断点与 `MEMORY.md` 准入卡片，区分三级锚定置信度（`explicit`/`inferred_dirty`/`unresolved`），支持 `-s` 显式目标纠偏、`--no-dirty` 隔离脏文件、`--host`/`--event` 宿主原生 Hook 接入（含 Antigravity `replace_file_content`/`multi_replace_file_content` 门禁）及 `--set-diagnosis` 受校验更新 `v2` 快照诊断状态。 |
+| **`agate workspace`** | 多工具独立窗口视图 | 消除同仓多工具规则并存干扰与串味 | 提供 `plan/apply/restore/open`（支持 `-t` 逗号分隔多目标），在 `.ai-memory/workspaces/<target>.code-workspace` 生成带托管归属指纹（`agateManaged`/`agateTarget`/`agateDigest`）的窗口级规则过滤视图，防误覆盖用户文件且零侵入团队 `.vscode/settings.json`。 |
+| **`agate isolate`** | Git 私有隔离治理 | 杜绝 AI 私有状态污染团队仓库 | 基于原生 `.git/info/exclude` 隐形屏蔽 18 项 AI 缓存、草稿与私有配置（包含 `.agate/config.local.toml`、`.env*` 与 `*.agate.bak`），不修改公共 `.gitignore`，团队零感知。 |
+| **`agate verify`** | 闭环自检物证交付 | 杜绝伪交付与无效死循环试错 | **阶段 0** 静态扫描（拦截密钥、大文件、未完工占位符等 7 大红线，支持 `--staged` 固定索引快照审查与 `--commit <ref>` 指定提交快照验证）+ **阶段 1** 优先调度自检脚本或测试套件，输出绿色 `[PASS]` 物证，连续失败触发**两振硬熔断**。 |
+| **`agate task`** | 跨 Agent / 多角色任务接力 | 跨工具任务脱节、多会话串味与冲突 | 提供 `status/claim/handover/resume/done` 全流程状态机驱动，支持 `--role dev\|test\|ops` 多角色协同、只读预检前置、独立会话角色卡、多会话租约互斥锁、代码快照一致性核验、`ops` 物证元数据签名校验与接力四要素结构化传承。 |
+| **`agate export / view`** | HTML 审查物证报告 | 异步代码复盘与人类直观核验 | 将任务看板、Git Diff 对比、已脱敏安全审计与四态测试物证（支持 `Shareable` 脱敏模式）一键编译为零网络外链依赖的自包含单文件 HTML 凭单，支持系统默认浏览器安全秒级预览。 |
 | **`agate scan`** | 智能拓扑嗅探推导 | 自动化补齐项目架构全景 | 智能分析工程构建文件（Maven / npm / Go / Python 等）与核心端口拓扑，支持 `--write` 确定性正斜杠路径排序稳定回填双地图。 |
-| **`agate hook`** | Git 双重物理门禁 | 拦截未验证代码与越权外溢 | 挂载本地 `pre-commit`（暂存区定向自检）与 `pre-push`（白名单授权物理防偷跑），支持 `status` 门禁状态看板。 |
-| **`agate ci`** | 远程 CI/CD 自动化门禁 | 杜绝不合格半成品与风险入库 | `agate ci verify` 固定启用严格模式与自包含 HTML 审查物证报告生成，原生适配 GitHub Actions 与 GitLab CI 流水线。 |
+| **`agate hook`** | Git 与原生双重物理门禁 | 拦截未验证代码与越权外溢 | 挂载本地 `pre-commit`（暂存区定向自检）与 `pre-push`（白名单授权防偷跑并绑定待推送提交快照，链式保留既有第三方 Hook），支持 `status` 看板与 `native status/rollback`。 |
+| **`agate ci`** | 远程 CI/CD 自动化门禁 | 杜绝不合格半成品与风险入库 | `agate ci verify [--base <ref>] [--head <ref>]` 固定启用严格模式与可分享脱敏 HTML 审查物证报告生成，原生适配 GitHub Actions 与 GitLab CI 流水线。 |
 | **策略配置** | 项目级声明式规则底座 | 消除配置离散与团队规则漂移 | 识别根目录 `.agate/config.toml`，支持团队统一固化 Agent 规约目标、声明式自定义工具档案、严格测试开关与 Hook 安装策略，支持命令行动态覆盖。 |
 
 ---
@@ -109,7 +109,9 @@ agate init -t claude                  # 仅针对 Claude Code (CLAUDE.md)
 agate init -t windsurf                # 仅针对 Windsurf (.windsurfrules)
 agate init -t all                     # 全量挂载所有已注册与项目声明的 Agent 工具
 agate init -t cursor --dry-run        # 只读预览分发计划、入口盘点与重叠读取诊断（零文件写入）
-agate init -t codex --allow-tracked   # 显式允许受管合并已受 Git 跟踪的规则文件
+agate init -t cursor --no-git               # 不建 Git 仓库；目录已是仓库时仍写入排除和门禁
+agate init -t codex --allow-tracked         # 显式允许受管合并已受 Git 跟踪的规则文件
+agate init -t cursor --native-hooks=require # 强制装配宿主原生 Hook，遇跳过或阻塞即报错
 
 # 未指定 -t 时，按 [项目 agent.targets 配置 > 当前 Agent 环境指纹 > 已有规则入口] 顺序选择；空白未知环境会提示显式指定 -t
 
@@ -120,7 +122,7 @@ agate init -t codex --allow-tracked   # 显式允许受管合并已受 Git 跟�
 ```text
 [agate] 正在为工程 [my-project] 挂载防护体系...
   [+] 已生成 .ignore (索引防爆仓)
-  [+] 已向 .git/info/exclude 注入 17 项隔离清单 (私有配置完全隐形)
+  [+] 已向 .git/info/exclude 注入 18 项隔离清单 (私有配置完全隐形)
   [+] 已挂载 cursor 规约 -> .cursorrules
   [+] 已生成 MAP.md 架构地图骨架
   [+] 已生成 contexts/context.md (技术契约骨架)
@@ -166,16 +168,17 @@ agate profile add continue --path .continue/rules/agate.md --format markdown
   agate prompt --hook --host cursor --event preToolUse < event.json
   agate prompt --hook --host cursor --event postToolUse < event.json
 
-  # Antigravity IDE 2.8.0 已实机通过。PostInvocation 无 response 时回读 transcriptPath；确认轮无 TurnID 时绑定 ActiveTurnID。
+  # Antigravity IDE 2.8.0 已实机通过。replace_file_content/multi_replace_file_content 均纳入结构化编辑门禁；
+  # PostInvocation 无 response 时结合轮次下界回读 transcriptPath；确认轮无 TurnID 时绑定 ActiveTurnID。
   # 契约见 contexts/context.md 的「Antigravity IDE 原生 Hook」。版本目录仍为空，init --native-hooks=auto 尚不会按已验收版本自动挂载。
   agate prompt --hook --host antigravity --event PreInvocation < event.json
   agate prompt --hook --host antigravity --event PostInvocation < event.json
   agate prompt --hook --host antigravity --event PreToolUse < event.json
 
-  # 受校验的诊断状态更新（与 preToolUse 门禁联动，拦截未诊断盲目出方案与写入）
+  # 受校验的诊断状态更新（同步更新 v2 会话快照，与 preToolUse 门禁联动拦截未诊断盲目出方案与写入）
   agate prompt --set-diagnosis confirmed --request-id <id> --evidence "现象...原因...依据..."
   ```
-- **多工具独立窗口视图（`agate workspace`）**：当同一仓库并存多个工具规则时，可生成窗口级 `.code-workspace` 过滤视图，每个 IDE 窗口仅展示自身规则与共享地图，零侵入团队 `.vscode/settings.json`：
+- **多工具独立窗口视图（`agate workspace`）**：当同一仓库并存多个工具规则时，可生成带托管归属指纹（`agateManaged`/`agateTarget`/`agateDigest`）的窗口级 `.code-workspace` 过滤视图（防误覆盖或误删用户自建/手改文件），每个 IDE 窗口仅展示自身规则与共享地图，零侵入团队 `.vscode/settings.json`：
   ```bash
   agate workspace plan                  # 只读预览各工具窗口将隐藏的其他规则文件
   agate workspace apply -t cursor,windsurf # 支持 -t 逗号分隔多目标生成 .ai-memory/workspaces/<target>.code-workspace
@@ -249,8 +252,9 @@ term_programs = ["example-ide"]
 # 基础模式：触发两阶段自检（静态安全审计 + 业务单测/自检脚本调度）
 agate verify
 
-# 进阶模式：
-agate verify --staged               # 仅定向审查 Git 暂存区待提交文件（空暂存区快速返回；有暂存变更时执行完整定向审查）
+# 进阶参数：
+agate verify --staged               # 仅定向审查 Git 暂存区固定索引快照（空暂存区快速返回；有暂存变更时执行完整定向审查）
+agate verify --commit <ref>         # 对指定 Git 提交检出隔离快照执行审计与测试（供 pre-push 绑定待推送提交）
 agate verify --strict               # 严格模式：未检测到自检脚本或测试套件时强制阻断交付
 agate verify --skip-guard           # 应急逃生模式：跳过 Phase 0 安全扫描，仅运行测试脚本
 agate verify --resume-after-break   # 人工确认排查修复后，解除两振硬熔断并重新执行验证
@@ -260,14 +264,14 @@ agate verify --resume-after-break   # 人工确认排查修复后，解除两振
 
 #### CI 与远程合并门禁
 
-仓库提供 `.github/workflows/agate.yml`，会在 Pull Request 和 `main` 分支推送时执行 `agate ci verify`，并上传 HTML 审查报告 Artifact；GitLab 项目可直接使用根目录的 `.gitlab-ci.yml`。请在 GitHub 仓库设置中将 `agate / Verify` 配置为 Required status check，才能把它作为远程合并门禁。
+仓库提供 `.github/workflows/agate.yml`，会在 Pull Request 和 `main` 分支推送时执行 `agate ci verify`，并上传可分享脱敏模式的 HTML 审查报告 Artifact；GitLab 项目可直接使用根目录的 `.gitlab-ci.yml`。请在 GitHub 仓库设置中将 `agate / Verify` 配置为 Required status check，才能把它作为远程合并门禁。
 
 本地 Hook 用于即时反馈，CI 用于远程最终裁决；即使本地绕过 Hook，未通过 CI 的 Pull Request 仍不能合并。
 
-CI 环境也可以直接运行：
+CI 环境也可以直接运行（支持显式指定基线范围或自动读取 GitHub/GitLab CI 变量）：
 
 ```bash
-agate ci verify
+agate ci verify [--base <ref>] [--head <ref>]
 ```
 
 #### Jev 可选语义决策辅助（规划中）
@@ -291,12 +295,16 @@ agate scan --write
 ### 5. Git 门禁生命周期与状态看板
 
 ```bash
-# 查看当前仓库 Git 门禁挂载状态看板
+# 查看当前仓库 Git 门禁与各宿主原生 Hook 状态看板
 agate hook status
+agate hook native status
 
-# 手动重新挂载或卸载门禁（卸载时精准清理自身，绝不删除用户自定义钩子）
+# 手动重新挂载或卸载本地 Git 门禁（链式保留既有第三方钩子，卸载按元数据精准恢复，绝不删除用户自定义钩子）
 agate hook install
 agate hook uninstall
+
+# 精准回退指定宿主的 Agate 原生 Hook 条目（保留用户自定义 Hook 条目）
+agate hook native rollback --host cursor
 ```
 
 ### 6. 自包含单文件 HTML 审查与复盘报告
@@ -330,13 +338,13 @@ agate task status
 # 认领当前任务并抢占租约互斥锁（支持 --agent 自定义与 --role dev|test|ops 角色声明，自动生成 .ai-memory/sessions/active-role.md 会话角色卡）
 agate task claim --role dev
 
-# 阶段完工并交接：强制自检门禁、绑定代码快照摘要 (snapshot_digest)、编译自包含 HTML 物证单并指定下一接棒角色
+# 阶段完工并交接：先只读预检锁/角色/状态再自检、绑定代码快照摘要 (snapshot_digest)、编译 HTML 物证并指定下一接棒角色
 agate task handover --to cursor --role dev --next-role test --note "阶段1鉴权核心已完成，单测绿灯"
 
 # 切换至新工具或新角色窗口后唤醒接棒：校验指定接棒人、角色身份与代码快照一致性，一键继承在途断点与接力四要素
 agate task resume --role test
 
-# 全量任务完工交付：执行最终全量自检门禁（ops 角色强制核验最新代码快照与审查物证绑定）、流转至 [DONE] 终态并彻底释放互斥锁
+# 全量任务完工交付：先预检后执行最终全量自检门禁（ops 角色跳过复验时强制核验前序 HTML SHA-256 与 <meta name="agate-evidence"> 元数据签名）、事务核验基线后流转至 [DONE] 终态并释放互斥锁
 agate task done --role ops --note "全量需求已交付，集成测试通过"
 ```
 
@@ -414,7 +422,7 @@ graph TD
 .\scripts\archive.cmd
 # 或直接调用：powershell -ExecutionPolicy Bypass -File .\scripts\archive.ps1
 ```
-> 产物将自动输出至 `bin/v<version>/` 目录（包含 `windows/agate.exe`、`linux/agate`、`darwin/agate_amd64`、`darwin/agate_arm64`）。当前源码版本是 `0.6.5`，本地归档在 `bin/v0.6.5/`。页首 GitHub Release 徽章指向已经发布的版本，不表示 `0.6.5` 已经上传。
+> 产物将自动输出至 `bin/v<version>/` 目录（包含 `windows/agate.exe`、`linux/agate`、`darwin/agate_amd64`、`darwin/agate_arm64`）。当前源码版本是 `0.6.7`，本地归档在 `bin/v0.6.7/`。页首 GitHub Release 徽章指向已经发布的版本，不表示 `0.6.7` 已经上传。
 
 ### 2. 语义化版本升级与云端自动化发布
 ```bash

@@ -417,7 +417,11 @@ func TestDivergedHookCommandUsesAbsolutePathWhenUntracked(t *testing.T) {
 	}
 	restore := agent.TestingAcceptNativeHookVersion(agent.Cursor, "1.2.3")
 	defer restore()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "agate-diverged-tracked-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
 	rt := agent.NativeRuntime{Host: agent.Cursor, ClientVer: "1.2.3", SupportsHook: true, WorkDir: dir}
 	plan, err := PlanNativeHooks(dir, agent.Cursor, rt, agent.NativeModeAuto)
 	if err != nil || plan == nil || plan.Skipped || plan.Conflict {
@@ -439,7 +443,11 @@ func TestDivergedHookCommandSkipsTrackedFile(t *testing.T) {
 	}
 	restore := agent.TestingAcceptNativeHookVersion(agent.Cursor, "1.2.3")
 	defer restore()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "agate-diverged-tracked-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
 	gitCmd(t, dir, "init")
 	hookDir := filepath.Join(dir, ".cursor")
 	if err := os.MkdirAll(hookDir, 0o755); err != nil {

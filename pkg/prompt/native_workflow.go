@@ -11,6 +11,20 @@ import (
 	"time"
 )
 
+// NativePlanFormatGuide 返回共享的原生 Hook 候选方案登记格式说明，确保编译器信封与解析器完全一致。
+func NativePlanFormatGuide() string {
+	return `### 原生 Hook 候选方案登记格式（仅可执行修改阶段输出）
+- 当请求为**只读探查/提问 (A 级)**，或故障排查尚处于 **待验证假设 (` + "`hypothesis`" + `)** 时，严禁输出 ` + "`agate-plan`" + ` 围栏，仅交付探查结果或排查计划。
+- 当故障已完成 5 要素诊断 (` + "`confirmed`" + `) 或属于明确新功能/常规改动 (` + "`not_applicable`" + `) 准备进入确认时，**必须在正文方案末尾附带唯一一个 ` + "`agate-plan`" + ` JSON 围栏**，否则回复「执行」后仍无法解锁结构化编辑：
+` + "```agate-plan" + `
+{
+  "diagnosis": "confirmed",
+  "files": ["相对仓库根路径/目标文件.go"]
+}
+` + "```" + `
+- 字段约定：` + "`diagnosis`" + ` 仅允许 ` + "`\"confirmed\"`" + ` 或 ` + "`\"not_applicable\"`" + `；` + "`files`" + ` 必须是非空的仓库内相对路径数组；围栏之后必须保留包含「执行」字样的确认提示。`
+}
+
 // ParseNativePlan 解析模型回复中的 ```agate-plan 标准声明块。
 func ParseNativePlan(response, workspace string) *NativePlanCandidate {
 	const opening = "\n```agate-plan\n"
@@ -251,45 +265,30 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 
 			canConsume := isConfirm && snap.PlanCandidate != nil && len(snap.PlanCandidate.Files) > 0 &&
 				snap.ObservedRead && !snap.Consumed
+			nextTurnID := firstText(event.TurnID, event.EventID, fmt.Sprintf("%d", time.Now().UnixNano()))
 
-			// 新的用户提交先清除旧批准，再判断是否消费当前待确认方案
+			var confirmedPreview []string
 			if canConsume {
-				now := time.Now().UTC()
-				snap.PlanConfirmed = true
-				snap.ConfirmedFiles = append([]string(nil), snap.PlanCandidate.Files...)
-				snap.ConfirmEventID = event.EventID
-				snap.ApprovedAt = &now
-				snap.Consumed = true
-				snap.Diagnosis = snap.PlanCandidate.Diagnosis
-				snap.DiagnosisSummary = snap.PlanCandidate.PlanSummary
-			} else {
-				clearNativeApproval(&snap)
-				if !isConfirm {
-					clearNativePlan(&snap)
-				} else {
-					// 没有新方案的「执行」不得沿用旧范围
-					clearNativePlan(&snap)
-				}
+				confirmedPreview = append([]string(nil), snap.PlanCandidate.Files...)
 			}
-			// 先落本轮 ActiveTurnID；宿主未提供轮次时，确认绑定回退到该值
-			snap.ActiveTurnID = firstText(event.TurnID, event.EventID, fmt.Sprintf("%d", time.Now().UnixNano()))
-			if canConsume {
-				snap.ConfirmedTurnID = firstText(confirmTurn, snap.ActiveTurnID)
-			}
-			snap.ObservedRead = false
-			snap.ObservedReadPath = ""
-			snap.WorkspaceRoot = workspace
-			snap.Host = opts.Host
 
 			compiled, compErr := CompilePrompt(CompileOptions{
-				RootDir:     firstText(opts.RootDir, workspace),
-				Instruction: instruction,
-				HookMode:    true,
+				RootDir:        firstText(opts.RootDir, workspace),
+				Instruction:    instruction,
+				HookMode:       true,
+				ConfirmedFiles: confirmedPreview,
 			})
 			if compErr != nil || compiled == nil || strings.TrimSpace(compiled.CompiledPrompt) == "" {
 				if compErr == nil {
 					compErr = fmt.Errorf("编译产物为空")
 				}
+				clearNativeApproval(&snap)
+				clearNativePlan(&snap)
+				snap.ActiveTurnID = nextTurnID
+				snap.ActiveTurnExplicit = false
+				snap.ObservedRead = false
+				snap.ObservedReadPath = ""
+				snap.ContextPath = ""
 				snap.DeliveryMode = "failed"
 				_ = store.SaveSnapshot(snap)
 				decision = NativeDecision{Block: true, Reason: "上下文编译失败: " + compErr.Error()}
@@ -297,9 +296,16 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				return nil
 			}
 
-			requestRecordKey := RecordID(sessionID, snap.ActiveTurnID, workspace)
+			requestRecordKey := RecordID(sessionID, nextTurnID, workspace)
 			contextPath, artErr := SaveContextArtifact(storeDir, requestRecordKey, compiled.CompiledPrompt)
 			if artErr != nil {
+				clearNativeApproval(&snap)
+				clearNativePlan(&snap)
+				snap.ActiveTurnID = nextTurnID
+				snap.ActiveTurnExplicit = false
+				snap.ObservedRead = false
+				snap.ObservedReadPath = ""
+				snap.ContextPath = ""
 				snap.DeliveryMode = "failed"
 				_ = store.SaveSnapshot(snap)
 				decision = NativeDecision{Block: true, Reason: "上下文产物保存失败: " + artErr.Error()}
@@ -307,9 +313,37 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				return nil
 			}
 
+			// 编译与产物落盘均成功后，再原子提交批准状态与本轮上下文绑定
+			if canConsume {
+				now := time.Now().UTC()
+				snap.PlanConfirmed = true
+				snap.ConfirmedFiles = append([]string(nil), snap.PlanCandidate.Files...)
+				snap.ConfirmEventID = event.EventID
+				snap.ConfirmedTurnID = firstText(confirmTurn, nextTurnID)
+				snap.ApprovedAt = &now
+				snap.Consumed = true
+				if snap.Diagnosis == "" || snap.Diagnosis == DiagnosisUndiagnosed {
+					snap.Diagnosis = snap.PlanCandidate.Diagnosis
+				}
+				if strings.TrimSpace(snap.DiagnosisSummary) == "" {
+					snap.DiagnosisSummary = snap.PlanCandidate.PlanSummary
+				}
+			} else {
+				clearNativeApproval(&snap)
+				clearNativePlan(&snap)
+			}
+			snap.ActiveTurnID = nextTurnID
+			snap.ActiveTurnExplicit = firstText(event.TurnID, event.EventID) != ""
+			snap.ObservedRead = false
+			snap.ObservedReadPath = ""
+			snap.WorkspaceRoot = workspace
+			snap.Host = opts.Host
 			snap.ContextPath = contextPath
 			snap.DeliveryMode = "pending_read"
 			if saveErr := store.SaveSnapshot(snap); saveErr != nil {
+				clearNativeApproval(&snap)
+				snap.ContextPath = ""
+				snap.DeliveryMode = "failed"
 				decision = NativeDecision{Block: true, Reason: "保存会话快照失败: " + saveErr.Error()}
 				actionErr = saveErr
 				return nil
@@ -324,6 +358,10 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 		case NativeEventReadCompleted:
 			if dec, blocked := requireControlledSession(event, opts, snap, workspace); blocked {
 				decision = dec
+				return nil
+			}
+			if snap.DeliveryMode == "failed" || strings.TrimSpace(snap.ContextPath) == "" {
+				decision = NativeDecision{Block: false}
 				return nil
 			}
 			// 成功的普通读取在待交付时返回本轮路径；只有精确命中本轮上下文文件才登记回执。
@@ -353,10 +391,16 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				decision = dec
 				return nil
 			}
-			// 迟到的旧轮回复不得登记方案
-			if event.TurnID != "" && snap.ActiveTurnID != "" && event.TurnID != snap.ActiveTurnID {
-				decision = NativeDecision{Block: false}
-				return nil
+			// 迟到的旧轮或无归属轮次回复不得登记方案
+			if snap.ActiveTurnID != "" {
+				if event.TurnID != "" && event.TurnID != snap.ActiveTurnID {
+					decision = NativeDecision{Block: false}
+					return nil
+				}
+				if event.TurnID == "" && snap.ActiveTurnExplicit {
+					decision = NativeDecision{Block: false}
+					return nil
+				}
 			}
 			if snap.ObservedRead {
 				if candidate := ParseNativePlan(event.Text, workspace); candidate != nil {
@@ -384,6 +428,10 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			// 只门禁结构化文件编辑。其余工具由宿主 Agent 按规约判断，这里不看命令文本、不看诊断。
 			if event.Action != NativeActionEdit {
 				decision = NativeDecision{Block: false}
+				return nil
+			}
+			if strings.TrimSpace(event.ParseError) != "" {
+				decision = NativeDecision{Block: true, Reason: event.ParseError}
 				return nil
 			}
 

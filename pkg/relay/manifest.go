@@ -52,7 +52,10 @@ type TaskManifest struct {
 	NextRole       string     `json:"next_role,omitempty"`
 	LastVerifiedAt string     `json:"last_verified_at"`
 	ReceiptHTML    string     `json:"receipt_html"`
+	ReceiptDigest  string     `json:"receipt_digest,omitempty"`
+	VerifyMode     string     `json:"verify_mode,omitempty"`
 	SnapshotDigest string     `json:"snapshot_digest"`
+	Revision       int64      `json:"revision,omitempty"`
 	UpdatedAt      string     `json:"updated_at"`
 	Body           string     `json:"-"` // Markdown 正文内容
 }
@@ -135,8 +138,17 @@ func ParseTaskBoard(content string) (*TaskManifest, error) {
 			manifest.LastVerifiedAt = val
 		case "receipt_html":
 			manifest.ReceiptHTML = val
+		case "receipt_digest":
+			manifest.ReceiptDigest = val
+		case "verify_mode":
+			manifest.VerifyMode = val
 		case "snapshot_digest":
 			manifest.SnapshotDigest = val
+		case "revision":
+			var rev int64
+			if _, scanErr := fmt.Sscanf(val, "%d", &rev); scanErr == nil {
+				manifest.Revision = rev
+			}
 		case "updated_at":
 			manifest.UpdatedAt = val
 		}
@@ -163,8 +175,17 @@ func FormatTaskBoard(m *TaskManifest) string {
 	}
 	sb.WriteString(fmt.Sprintf("last_verified_at: %s\n", m.LastVerifiedAt))
 	sb.WriteString(fmt.Sprintf("receipt_html: %s\n", m.ReceiptHTML))
+	if m.ReceiptDigest != "" {
+		sb.WriteString(fmt.Sprintf("receipt_digest: %s\n", m.ReceiptDigest))
+	}
+	if m.VerifyMode != "" {
+		sb.WriteString(fmt.Sprintf("verify_mode: %s\n", m.VerifyMode))
+	}
 	if m.SnapshotDigest != "" {
 		sb.WriteString(fmt.Sprintf("snapshot_digest: %s\n", m.SnapshotDigest))
+	}
+	if m.Revision > 0 {
+		sb.WriteString(fmt.Sprintf("revision: %d\n", m.Revision))
 	}
 	sb.WriteString(fmt.Sprintf("updated_at: %s\n", m.UpdatedAt))
 	sb.WriteString("---\n\n")

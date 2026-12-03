@@ -3,13 +3,17 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"agate/pkg/config"
@@ -27,7 +31,36 @@ var (
 	flagStaged           bool
 	flagReport           bool
 	flagResumeAfterBreak bool
+	flagVerifyCommit     string
+	flagVerifyShareable  bool
+	flagVerifyDiffBase   string
+	flagVerifyDiffHead   string
+	flagVerifyDiffSource string
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type dynamicTestOutcome struct {
+	Passed  bool
+	Skipped bool
+	Summary string
+	Err     error
+}
 
 var verifyCmd = &cobra.Command{
 	Use:   "verify",
@@ -41,12 +74,48 @@ var verifyCmd = &cobra.Command{
 		startTime := time.Now()
 		fmt.Fprintln(out, "=== [agate verify] 闭环自检 ===")
 
+		if flagStaged && strings.TrimSpace(flagVerifyCommit) != "" {
+			return fmt.Errorf("--staged 与 --commit 不能同时使用")
+		}
+
 		// 解析统一的仓库/工程根目录，兼容子目录调用 (AG-016)
 		workDir := "."
 		if repoRoot, err := git.GetRepoRoot("."); err == nil && repoRoot != "" {
 			workDir = repoRoot
 		}
-		projectConfig, configPath, configErr := config.Load(workDir)
+
+		// 检出目标快照：
+		// 1) --commit：基于只读 worktree 锁定待推送提交快照
+		// 2) --staged：在读取策略与静态审计之前先锁定不可变 git write-tree 快照，保证策略、审计、测试严格同源
+		auditRoot := workDir
+		testRoot := workDir
+		configRoot := workDir
+		stagedTreeOID := ""
+		var idxSnapErr error
+
+		if commitSpec := strings.TrimSpace(flagVerifyCommit); commitSpec != "" {
+			snapDir, cleanupSnap, snapErr := prepareCommitSnapshot(workDir, commitSpec)
+			if snapErr != nil {
+				return snapErr
+			}
+			defer cleanupSnap()
+			auditRoot = snapDir
+			configRoot = snapDir
+			testRoot = snapDir
+			fmt.Fprintf(out, "  [i] 已锁定目标提交快照进行隔离验证: %s\n", commitSpec)
+		} else if flagStaged && git.IsGitRepo() {
+			idxSnapDir, treeOID, cleanupIdx, snapErr := prepareIndexSnapshot(workDir)
+			if snapErr != nil {
+				idxSnapErr = snapErr
+			} else {
+				defer cleanupIdx()
+				stagedTreeOID = treeOID
+				configRoot = idxSnapDir
+				testRoot = idxSnapDir
+			}
+		}
+
+		projectConfig, configPath, configErr := config.Load(configRoot)
 		if configErr != nil {
 			return configErr
 		}
@@ -55,7 +124,12 @@ var verifyCmd = &cobra.Command{
 				fmt.Fprintf(out, "  \033[93m[i] %s\033[0m\n", warning)
 			}
 		}
-		if verifyFailureStreak(workDir) >= 2 {
+
+		streak, streakErr := verifyFailureStreakE(workDir)
+		if streakErr != nil {
+			return streakErr
+		}
+		if streak >= 2 {
 			if !flagResumeAfterBreak {
 				return fmt.Errorf("两振熔断已开启：请由人类确认修复后使用 --resume-after-break 恢复自检")
 			}
@@ -63,15 +137,42 @@ var verifyCmd = &cobra.Command{
 		}
 
 		var latestAuditResult *guard.AuditResult
-		triggerReport := func(testPassed bool, testOutput string) error {
+		triggerReport := func(forceFail bool, staticStatusOverride, staticReasonOverride, auditErrMsg string, testExecuted bool, testPassed bool, dynamicStatus, dynamicReason, testOutput string) error {
 			if flagReport {
+				staticStatus := strings.TrimSpace(staticStatusOverride)
+				staticReason := strings.TrimSpace(staticReasonOverride)
+				if staticStatus == "" {
+					staticStatus = reporter.CheckPassed
+					if flagSkipGuard {
+						staticStatus = reporter.CheckSkipped
+						if staticReason == "" {
+							staticReason = "已启用 --skip-guard 跳过 Phase 0 静态审计"
+						}
+					} else if strings.TrimSpace(auditErrMsg) != "" {
+						staticStatus = reporter.CheckFailed
+					} else if latestAuditResult != nil && latestAuditResult.HasErrors() {
+						staticStatus = reporter.CheckBlocked
+					}
+				}
 				outPath, _, err := reporter.BuildReport(reporter.ReportOptions{
-					RootDir:     workDir,
-					Staged:      flagStaged,
-					Duration:    time.Since(startTime).Round(time.Millisecond).String(),
-					TestPassed:  testPassed,
-					TestOutput:  testOutput,
-					AuditResult: latestAuditResult,
+					RootDir:       workDir,
+					Staged:        flagStaged,
+					SkipGuard:     flagSkipGuard,
+					Shareable:     flagVerifyShareable,
+					DiffBase:      flagVerifyDiffBase,
+					DiffHead:      flagVerifyDiffHead,
+					DiffSource:    flagVerifyDiffSource,
+					Duration:      time.Since(startTime).Round(time.Millisecond).String(),
+					ForceFail:     forceFail,
+					AuditError:    auditErrMsg,
+					StaticStatus:  staticStatus,
+					StaticReason:  staticReason,
+					TestExecuted:  testExecuted,
+					TestPassed:    testPassed,
+					DynamicStatus: dynamicStatus,
+					DynamicReason: dynamicReason,
+					TestOutput:    testOutput,
+					AuditResult:   latestAuditResult,
 				})
 				if err != nil {
 					return fmt.Errorf("生成 HTML 审查物证报告失败: %w", err)
@@ -82,58 +183,82 @@ var verifyCmd = &cobra.Command{
 		}
 
 		// Phase 0: 仓库安全与代码洁癖前置拦截（支持 --skip-guard 应急逃生与 --staged 暂存区定向模式）
-		onFail := func(summary string, err error) error {
+		onFail := func(staticStatusOverride, staticReasonOverride, auditErrMsg string, testExecuted bool, dynamicStatus, dynamicReason, summary string, err error) error {
 			elapsed := time.Since(startTime).Round(time.Millisecond)
 			fmt.Fprintf(out, "\033[91m[FAIL] %s (耗时: %v)\033[0m\n", summary, elapsed)
-			streak := recordVerifyFailure(workDir)
-			printCircuitBreakerWarning(out, streak)
-			if reportErr := triggerReport(false, summary); reportErr != nil {
+			newStreak, recErr := recordVerifyFailureE(workDir)
+			if recErr != nil {
+				return fmt.Errorf("%w (同时记录两振计数失败: %v)", err, recErr)
+			}
+			printCircuitBreakerWarning(out, newStreak)
+			if reportErr := triggerReport(true, staticStatusOverride, staticReasonOverride, auditErrMsg, testExecuted, false, dynamicStatus, dynamicReason, summary); reportErr != nil {
 				return reportErr
 			}
 			return err
 		}
 
-		onSuccess := func(summary string) error {
+		onSuccess := func(testExecuted bool, testPassed bool, dynamicStatus, dynamicReason, summary string) error {
 			elapsed := time.Since(startTime).Round(time.Millisecond)
 			fmt.Fprintf(out, "\033[92m[PASS] %s (耗时: %v)\033[0m\n", summary, elapsed)
-			if reportErr := triggerReport(true, summary); reportErr != nil {
+			if reportErr := triggerReport(false, "", "", "", testExecuted, testPassed, dynamicStatus, dynamicReason, summary); reportErr != nil {
 				return reportErr
 			}
-			recordVerifySuccess(workDir)
+			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
+				return fmt.Errorf("自检通过，但清理两振熔断计数失败: %w", clrErr)
+			}
 			return nil
+		}
+
+		if idxSnapErr != nil {
+			latestAuditResult = &guard.AuditResult{}
+			return onFail(reporter.CheckFailed, "物化暂存区索引快照失败", idxSnapErr.Error(), false, reporter.CheckFailed, "物化暂存区索引快照失败，未执行动态测试", fmt.Sprintf("物化暂存区索引快照失败: %v", idxSnapErr), idxSnapErr)
 		}
 
 		// Phase 0 扫描
 		if flagSkipGuard {
 			fmt.Fprintln(out, "  \033[93m[!] 已启用 --skip-guard 应急模式，跳过 Phase 0 安全红线扫描\033[0m")
 		} else if flagStaged {
-			stagedFiles, err := git.GetStagedFiles(workDir)
-			if err != nil {
-				fmt.Fprintln(out, "  \033[93m[!] 无法获取暂存区文件 (当前可能不在 Git 仓库)，平滑回退全量扫描\033[0m")
-				auditResult := guard.RunPreflightAudit(workDir)
+			if !git.IsGitRepo() {
+				fmt.Fprintln(out, "  \033[93m[!] 当前目录不在 Git 仓库，平滑回退全量扫描\033[0m")
+				auditResult := guard.RunPreflightAudit(auditRoot)
 				latestAuditResult = auditResult
 				auditResult.PrintReport()
 				if auditResult.HasErrors() {
-					return onFail("Phase 0 安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
+					return onFail(reporter.CheckBlocked, "", "", false, reporter.CheckSkipped, "Phase 0 安全红线拦截，未执行动态测试", "Phase 0 安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
 				}
-			} else if len(stagedFiles) == 0 {
-				fmt.Fprintln(out, "  [i] 当前 Git 暂存区 (Index) 无待提交文件，跳过自检")
-				return onSuccess("暂存区就绪")
 			} else {
-				fmt.Fprintf(out, "  [i] 命中 Git 暂存区审查模式，定向审查 %d 个待提交文件...\n", len(stagedFiles))
-				auditResult := guard.RunStagedAudit(workDir, stagedFiles)
+				stagedChanges, err := getStagedChangesFromTree(workDir, stagedTreeOID)
+				if err != nil {
+					latestAuditResult = &guard.AuditResult{}
+					return onFail(reporter.CheckFailed, "读取 Git 暂存区快照失败", err.Error(), false, reporter.CheckSkipped, "读取 Git 暂存区快照失败，未执行动态测试", fmt.Sprintf("读取 Git 暂存区失败: %v", err), err)
+				}
+				if len(stagedChanges) == 0 {
+					fmt.Fprintln(out, "  [i] 当前 Git 暂存区 (Index) 无待提交变动，跳过自检")
+					return onSuccess(false, false, reporter.CheckSkipped, "当前 Git 暂存区无待提交变动，未执行动态测试", "暂存区无变动 (未执行动态测试)")
+				}
+
+				fmt.Fprintf(out, "  [i] 命中 Git 暂存区审查模式，定向审查 %d 条待提交变更...\n", len(stagedChanges))
+				entries := make([]guard.StagedEntry, 0, len(stagedChanges))
+				for _, ch := range stagedChanges {
+					entries = append(entries, guard.StagedEntry{
+						Status:  ch.Status,
+						Path:    ch.Path,
+						OldPath: ch.OldPath,
+					})
+				}
+				auditResult := guard.RunStagedChangesAuditWithSnapshot(workDir, configRoot, stagedTreeOID, entries)
 				latestAuditResult = auditResult
 				auditResult.PrintReport()
 				if auditResult.HasErrors() {
-					return onFail("Phase 0 暂存区安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
+					return onFail(reporter.CheckBlocked, "", "", false, reporter.CheckSkipped, "Phase 0 暂存区安全红线拦截，未执行动态测试", "Phase 0 暂存区安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
 				}
 			}
 		} else {
-			auditResult := guard.RunPreflightAudit(workDir)
+			auditResult := guard.RunPreflightAudit(auditRoot)
 			latestAuditResult = auditResult
 			auditResult.PrintReport()
 			if auditResult.HasErrors() {
-				return onFail("Phase 0 全量安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
+				return onFail(reporter.CheckBlocked, "", "", false, reporter.CheckSkipped, "Phase 0 全量安全红线拦截，未执行动态测试", "Phase 0 全量安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
 			}
 		}
 
@@ -143,17 +268,190 @@ var verifyCmd = &cobra.Command{
 		if flagStrict || cmd.Flags().Changed("strict") {
 			effectiveStrict = flagStrict
 		}
-		passed, summary, testErr := runDynamicTests(workDir, effectiveStrict)
-		if testErr != nil || !passed {
-			return onFail(fmt.Sprintf("自检未通过，拒绝交付：%s", summary), testErr)
+		outcome := runDynamicTestsWithOutcome(testRoot, effectiveStrict)
+		if outcome.Err != nil || !outcome.Passed {
+			dynStatus := reporter.CheckFailed
+			dynReason := ""
+			if outcome.Skipped {
+				dynStatus = reporter.CheckBlocked
+				dynReason = "严格模式拦截：缺少可用测试套件或运行工具链"
+			}
+			return onFail("", "", "", !outcome.Skipped, dynStatus, dynReason, fmt.Sprintf("自检未通过，拒绝交付：%s", outcome.Summary), outcome.Err)
 		}
 
-		return onSuccess(summary)
+		if outcome.Skipped {
+			return onSuccess(false, false, reporter.CheckSkipped, "未检测到测试套件或缺少运行工具链，仅完成静态合规检查", outcome.Summary)
+		}
+		return onSuccess(true, true, reporter.CheckPassed, "", outcome.Summary)
 	},
+}
+
+func prepareCommitSnapshot(repoDir, commitRef string) (string, func(), error) {
+	cleanRef := strings.TrimSpace(commitRef)
+	if cleanRef == "" || strings.HasPrefix(cleanRef, "-") {
+		return "", nil, fmt.Errorf("非法的目标提交引用: %q", commitRef)
+	}
+	revCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", cleanRef+"^{commit}")
+	revCmd.Dir = repoDir
+	revOut, err := revCmd.Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("无法解析目标提交快照 %q: %w", cleanRef, err)
+	}
+	resolvedCommit := strings.TrimSpace(string(revOut))
+	if resolvedCommit == "" {
+		return "", nil, fmt.Errorf("目标提交 %q 解析结果为空", cleanRef)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "agate-verify-commit-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("创建提交快照临时目录失败: %w", err)
+	}
+
+	wtCmd := exec.Command("git", "worktree", "add", "--detach", tmpDir, resolvedCommit)
+	wtCmd.Dir = repoDir
+	if out, wtErr := wtCmd.CombinedOutput(); wtErr != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, fmt.Errorf("检出提交快照 %s 失败: %s: %w", resolvedCommit, strings.TrimSpace(string(out)), wtErr)
+	}
+
+	cleanup := func() {
+		rmCmd := exec.Command("git", "worktree", "remove", "--force", tmpDir)
+		rmCmd.Dir = repoDir
+		_ = rmCmd.Run()
+		_ = os.RemoveAll(tmpDir)
+	}
+	return tmpDir, cleanup, nil
+}
+
+func prepareIndexSnapshot(repoDir string) (string, string, func(), error) {
+	writeCmd := exec.Command("git", "write-tree")
+	writeCmd.Dir = repoDir
+	var writeStderr strings.Builder
+	writeCmd.Stderr = &writeStderr
+	treeOut, err := writeCmd.Output()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("锁定 Git 暂存区树快照失败: %s: %w", strings.TrimSpace(writeStderr.String()), err)
+	}
+	treeOID := strings.TrimSpace(string(treeOut))
+	if treeOID == "" {
+		return "", "", nil, fmt.Errorf("锁定 Git 暂存区树快照返回空对象")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "agate-verify-index-*")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("创建暂存区快照临时目录失败: %w", err)
+	}
+	tmpIdxFile, err := os.CreateTemp("", "agate-idx-*")
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, fmt.Errorf("创建临时索引文件失败: %w", err)
+	}
+	tmpIdxPath := tmpIdxFile.Name()
+	_ = tmpIdxFile.Close()
+	_ = os.Remove(tmpIdxPath)
+	defer os.Remove(tmpIdxPath)
+
+	env := append(os.Environ(), "GIT_INDEX_FILE="+tmpIdxPath)
+
+	readCmd := exec.Command("git", "read-tree", treeOID)
+	readCmd.Dir = repoDir
+	readCmd.Env = env
+	if out, readErr := readCmd.CombinedOutput(); readErr != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, fmt.Errorf("加载 Git 暂存区树快照 %s 失败: %s: %w", treeOID, strings.TrimSpace(string(out)), readErr)
+	}
+
+	prefix := filepath.ToSlash(tmpDir)
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	cmd := exec.Command("git", "checkout-index", "-a", "-f", "--prefix="+prefix)
+	cmd.Dir = repoDir
+	cmd.Env = env
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, fmt.Errorf("导出 Git 暂存区快照失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(tmpDir)
+	}
+	return tmpDir, treeOID, cleanup, nil
+}
+
+func getStagedChangesFromTree(repoDir, treeOID string) ([]git.StagedChange, error) {
+	baseRef := ""
+	headCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+	headCmd.Dir = repoDir
+	if out, err := headCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		baseRef = strings.TrimSpace(string(out))
+	} else {
+		emptyCmd := exec.Command("git", "hash-object", "-t", "tree", "--stdin")
+		emptyCmd.Dir = repoDir
+		emptyCmd.Stdin = strings.NewReader("")
+		emptyOut, emptyErr := emptyCmd.Output()
+		if emptyErr != nil {
+			return nil, fmt.Errorf("计算 Git 空树基准失败: %w", emptyErr)
+		}
+		baseRef = strings.TrimSpace(string(emptyOut))
+	}
+
+	diffCmd := exec.Command("git", "diff-tree", "-r", "-M", "--no-commit-id", "--name-status", "-z", baseRef, treeOID)
+	diffCmd.Dir = repoDir
+	out, err := diffCmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("比较暂存区树快照变更失败: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	tokens := strings.Split(string(out), "\x00")
+	var changes []git.StagedChange
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "" {
+			continue
+		}
+		status := tok
+		if len(status) > 0 && (status[0] == 'R' || status[0] == 'C') {
+			if i+2 >= len(tokens) {
+				break
+			}
+			oldPath := tokens[i+1]
+			newPath := tokens[i+2]
+			i += 2
+			changes = append(changes, git.StagedChange{
+				Status:  string(status[0]),
+				OldPath: filepath.ToSlash(oldPath),
+				Path:    filepath.ToSlash(newPath),
+			})
+			continue
+		}
+		if i+1 >= len(tokens) {
+			break
+		}
+		pathTok := tokens[i+1]
+		i++
+		if pathTok == "" {
+			continue
+		}
+		changes = append(changes, git.StagedChange{
+			Status: string(status[0]),
+			Path:   filepath.ToSlash(pathTok),
+		})
+	}
+	return changes, nil
 }
 
 // runDynamicTests 调度 Phase 1 动态测试（优先自检脚本，其次框架探测）
 func runDynamicTests(workDir string, strict bool) (passed bool, summary string, err error) {
+	outcome := runDynamicTestsWithOutcome(workDir, strict)
+	return outcome.Passed, outcome.Summary, outcome.Err
+}
+
+const scriptExitNoToolchain = 3
+
+func runDynamicTestsWithOutcome(workDir string, strict bool) dynamicTestOutcome {
 	out := rootCmd.OutOrStdout()
 	// 1. 优先探测专有验证脚本
 	customScript, shellCmd, shellArgs := detectCustomScript(workDir)
@@ -161,13 +459,38 @@ func runDynamicTests(workDir string, strict bool) (passed bool, summary string, 
 		fmt.Fprintf(out, "执行本地自检脚本: %s\n", customScript)
 		output, runErr := runShellCommandInDir(workDir, shellCmd, shellArgs...)
 		if runErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(runErr, &exitErr) && exitErr.ExitCode() == scriptExitNoToolchain && strings.Contains(output, "[SKIP:NO_TOOLCHAIN]") {
+				if strict {
+					return dynamicTestOutcome{
+						Passed:  false,
+						Skipped: true,
+						Summary: fmt.Sprintf("严格模式拦截: 本地自检脚本 %s 因缺少运行工具链未执行必需测试\n%s", customScript, tailLines(output, maxTestLogLines)),
+						Err:     fmt.Errorf("严格模式拦截: %s 缺少运行工具链，拒绝伪交付", customScript),
+					}
+				}
+				return dynamicTestOutcome{
+					Passed:  true,
+					Skipped: true,
+					Summary: fmt.Sprintf("静态合规通过 (本地脚本 %s 缺少运行工具链，未执行动态测试)\n%s", customScript, tailLines(output, maxTestLogLines)),
+				}
+			}
 			if isCommandNotFoundError(runErr) {
 				fmt.Fprintf(out, "\033[93m[提示] 调度本地脚本 %s 失败 (环境未找到 %s 命令)，平滑降级至框架探测\033[0m\n", customScript, shellCmd)
 			} else {
-				return false, fmt.Sprintf("本地自检脚本 %s 执行失败: %v\n%s", customScript, runErr, tailLines(output, maxTestLogLines)), fmt.Errorf("本地自检未通过: %w", runErr)
+				return dynamicTestOutcome{
+					Passed:  false,
+					Skipped: false,
+					Summary: fmt.Sprintf("本地自检脚本 %s 执行失败: %v\n%s", customScript, runErr, tailLines(output, maxTestLogLines)),
+					Err:     fmt.Errorf("本地自检未通过: %w", runErr),
+				}
 			}
 		} else {
-			return true, fmt.Sprintf("本地自检脚本 %s 验证通过\n%s", customScript, tailLines(output, maxTestLogLines)), nil
+			return dynamicTestOutcome{
+				Passed:  true,
+				Skipped: false,
+				Summary: fmt.Sprintf("本地自检脚本 %s 验证通过\n%s", customScript, tailLines(output, maxTestLogLines)),
+			}
 		}
 	}
 
@@ -176,18 +499,36 @@ func runDynamicTests(workDir string, strict bool) (passed bool, summary string, 
 		fmt.Fprintf(out, "未配置专用脚本，自动调度 %s 测试套件...\n", name)
 		output, runErr := runShellCommandInDir(workDir, shell, args...)
 		if runErr != nil {
-			return false, fmt.Sprintf("%s 测试执行失败: %v\n%s", name, runErr, tailLines(output, maxTestLogLines)), fmt.Errorf("%s 测试未通过: %w", name, runErr)
+			return dynamicTestOutcome{
+				Passed:  false,
+				Skipped: false,
+				Summary: fmt.Sprintf("%s 测试执行失败: %v\n%s", name, runErr, tailLines(output, maxTestLogLines)),
+				Err:     fmt.Errorf("%s 测试未通过: %w", name, runErr),
+			}
 		}
-		return true, fmt.Sprintf("%s 测试套件验证通过\n%s", name, tailLines(output, maxTestLogLines)), nil
+		return dynamicTestOutcome{
+			Passed:  true,
+			Skipped: false,
+			Summary: fmt.Sprintf("%s 测试套件验证通过\n%s", name, tailLines(output, maxTestLogLines)),
+		}
 	}
 
 	// 3. 通用完备性检查（未配置自检脚本且无可用框架测试套件）
 	if strict {
-		return false, "严格模式拦截: 未检测到自检脚本或测试套件", fmt.Errorf("未检测到自动化测试套件或自检脚本，严格模式拒绝伪交付")
+		return dynamicTestOutcome{
+			Passed:  false,
+			Skipped: true,
+			Summary: "严格模式拦截: 未检测到自检脚本或测试套件",
+			Err:     fmt.Errorf("未检测到自动化测试套件或自检脚本，严格模式拒绝伪交付"),
+		}
 	}
 
 	fmt.Fprintln(out, "\033[93m[WARN] 未检测到自动化测试套件或自检脚本 (verify.sh/cmd)，动态测试已跳过\033[0m")
-	return true, "静态合规通过 (未执行动态测试)", nil
+	return dynamicTestOutcome{
+		Passed:  true,
+		Skipped: true,
+		Summary: "静态合规通过 (未执行动态测试)",
+	}
 }
 
 func detectCustomScript(dir ...string) (script, shell string, args []string) {
@@ -306,7 +647,7 @@ func runShellCommandInDir(dir string, command string, args ...string) (string, e
 	if dir != "" && dir != "." {
 		cmd.Dir = dir
 	}
-	var output bytes.Buffer
+	var output syncBuffer
 	cmd.Stdout = io.MultiWriter(os.Stdout, &output)
 	cmd.Stderr = io.MultiWriter(os.Stderr, &output)
 	cmd.Stdin = os.Stdin
@@ -322,28 +663,154 @@ func isCommandNotFoundError(err error) bool {
 	return strings.Contains(msg, "executable file not found") || strings.Contains(msg, "not found") || strings.Contains(msg, "cannot find the file")
 }
 
-func recordVerifySuccess(workDir string) {
+var verifyStreakMu sync.Mutex
+var verifyStreakSeq uint64
+
+func checkAIStateDir(workDir string) error {
+	aiDir := filepath.Join(workDir, ".ai-memory")
+	if info, err := os.Lstat(aiDir); err == nil && !info.IsDir() {
+		return fmt.Errorf("状态目录异常（%s 存在但不是目录）", aiDir)
+	}
+	return nil
+}
+
+func acquireVerifyStreakLock(workDir string) (func(), error) {
+	if err := checkAIStateDir(workDir); err != nil {
+		return nil, err
+	}
+	verifyStreakMu.Lock()
+	lockDir := filepath.Join(workDir, ".ai-memory", "locks")
+	if err := os.MkdirAll(lockDir, 0755); err != nil {
+		verifyStreakMu.Unlock()
+		return nil, fmt.Errorf("创建熔断锁目录失败: %w", err)
+	}
+	lockPath := filepath.Join(lockDir, "verify-streak.lock")
+	seq := atomic.AddUint64(&verifyStreakSeq, 1)
+	token := fmt.Sprintf("%d-%d-%d\n", os.Getpid(), time.Now().UnixNano(), seq)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			_, wErr := f.WriteString(token)
+			cErr := f.Close()
+			if wErr != nil || cErr != nil {
+				_ = os.Remove(lockPath)
+				verifyStreakMu.Unlock()
+				return nil, fmt.Errorf("写入熔断状态锁失败: %v / %v", wErr, cErr)
+			}
+			return func() {
+				if cur, rErr := os.ReadFile(lockPath); rErr == nil && string(cur) == token {
+					_ = os.Remove(lockPath)
+				}
+				verifyStreakMu.Unlock()
+			}, nil
+		}
+		if !os.IsExist(err) {
+			// Windows 下并发删除刚关闭的锁文件时，短暂 DELETE_PENDING 会返回 Access is denied
+			if runtime.GOOS == "windows" && os.IsPermission(err) && time.Now().Before(deadline) {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
+			verifyStreakMu.Unlock()
+			return nil, fmt.Errorf("创建熔断状态锁失败: %w", err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			stalePath := fmt.Sprintf("%s.stale.%d", lockPath, time.Now().UnixNano())
+			if os.Rename(lockPath, stalePath) == nil {
+				_ = os.Remove(stalePath)
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			verifyStreakMu.Unlock()
+			return nil, fmt.Errorf("获取两振熔断状态锁超时: %s", lockPath)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func readVerifyStreakUnlocked(workDir string) (int, error) {
+	if err := checkAIStateDir(workDir); err != nil {
+		return 0, err
+	}
 	streakFile := filepath.Join(workDir, ".ai-memory", ".verify_streak")
-	_ = os.Remove(streakFile)
+	data, err := os.ReadFile(streakFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("读取两振熔断计数失败 (%s): %w", streakFile, err)
+	}
+	raw := strings.TrimSpace(string(data))
+	count, convErr := strconv.Atoi(raw)
+	if convErr != nil || count < 0 {
+		return 0, fmt.Errorf("两振熔断计数文件损坏 (%s): 非法计数 %q", streakFile, raw)
+	}
+	return count, nil
+}
+
+func verifyFailureStreakE(workDir string) (int, error) {
+	unlock, err := acquireVerifyStreakLock(workDir)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	return readVerifyStreakUnlocked(workDir)
 }
 
 func verifyFailureStreak(workDir string) int {
-	data, err := os.ReadFile(filepath.Join(workDir, ".ai-memory", ".verify_streak"))
+	count, err := verifyFailureStreakE(workDir)
 	if err != nil {
 		return 0
 	}
-	count := 0
-	_, _ = fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &count)
 	return count
 }
 
-func recordVerifyFailure(workDir string) int {
-	streakDir := filepath.Join(workDir, ".ai-memory")
-	_ = os.MkdirAll(streakDir, 0755)
-	streakFile := filepath.Join(streakDir, ".verify_streak")
+func recordVerifySuccessE(workDir string) error {
+	unlock, err := acquireVerifyStreakLock(workDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	streakFile := filepath.Join(workDir, ".ai-memory", ".verify_streak")
+	if err := os.Remove(streakFile); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理两振熔断计数文件失败 (%s): %w", streakFile, err)
+	}
+	return nil
+}
 
-	count := verifyFailureStreak(workDir) + 1
-	_ = harness.WriteFileAtomic(streakFile, []byte(fmt.Sprintf("%d", count)), 0644)
+func recordVerifySuccess(workDir string) {
+	_ = recordVerifySuccessE(workDir)
+}
+
+func recordVerifyFailureE(workDir string) (int, error) {
+	unlock, err := acquireVerifyStreakLock(workDir)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	streakDir := filepath.Join(workDir, ".ai-memory")
+	if err := os.MkdirAll(streakDir, 0755); err != nil {
+		return 0, fmt.Errorf("创建两振熔断状态目录失败: %w", err)
+	}
+	current, err := readVerifyStreakUnlocked(workDir)
+	if err != nil {
+		return 0, err
+	}
+	next := current + 1
+	streakFile := filepath.Join(streakDir, ".verify_streak")
+	if err := harness.WriteFileAtomic(streakFile, []byte(fmt.Sprintf("%d", next)), 0644); err != nil {
+		return 0, fmt.Errorf("持久化两振熔断计数失败: %w", err)
+	}
+	return next, nil
+}
+
+func recordVerifyFailure(workDir string) int {
+	count, err := recordVerifyFailureE(workDir)
+	if err != nil {
+		return 0
+	}
 	return count
 }
 
@@ -369,5 +836,6 @@ func init() {
 	verifyCmd.Flags().BoolVar(&flagStaged, "staged", false, "仅针对 Git 暂存区 (Index) 待提交文件进行高精度定向审查")
 	verifyCmd.Flags().BoolVar(&flagReport, "report", false, "自检完成后自动在 .ai-memory/reviews/ 生成自包含 HTML 审查物证报告")
 	verifyCmd.Flags().BoolVar(&flagResumeAfterBreak, "resume-after-break", false, "由人类确认后解除两振熔断并重新执行自检")
+	verifyCmd.Flags().StringVar(&flagVerifyCommit, "commit", "", "针对指定 Git 提交对象执行隔离快照验证（用于 pre-push 绑定待推送提交）")
 	rootCmd.AddCommand(verifyCmd)
 }

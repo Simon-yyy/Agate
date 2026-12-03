@@ -20,7 +20,7 @@ Agate 遵循**单一事实源（Single Source of Truth, SSOT）**原则：所有
 3. **3-Hop 寻路规范 (3-Hop Navigation)**：
    - 检索路径严格遵循：`MAP.md` (空间地图) -> `contexts/context.md` (技术契约) -> 目标源码，严禁无序全仓盲扫。
 4. **闭环验证与两振熔断 (Fail-Fast)**：
-   - 落盘后必须主动运行 `agate verify`（或 `agent-verify`）并以绿色 `[PASS]` 物证交付；
+   - 落盘后必须主动运行 `agate verify` 并以绿色 `[PASS]` 物证交付；
    - 同一错误连续 2 次自检未过，强制触发两振物理熔断（`IsFinal=true`），停步移交主控权。
 5. **绝对安全红线与动作外溢公理 (The Explicit Mandate Rule)**：
    - 动作二分：本地闭环动作（读取、编辑、本地测试、自检）在确认方案后可执行；外溢动作（Git 提交/推送/标签、Release 上传、包发布、CI 触发、数据库 DDL、破坏性删除）**默认绝对物理死锁**；
@@ -34,7 +34,7 @@ Agate 遵循**单一事实源（Single Source of Truth, SSOT）**原则：所有
 
 ## 二、 隐形隔离名单标准规范
 
-执行 `agate isolate` 或 `agate init` 时，系统会自动将以下清单写入本地 `.git/info/exclude`，静默忽略 AI 专有文件：
+执行 `agate isolate` 或 `agate init` 时，系统会自动将以下 18 项默认清单写入本地 `.git/info/exclude`，静默忽略 AI 专有文件。目录还不是 Git 仓库时，`agate init` 先通过物理路径解析穿透符号链接与目录联接校验受保护目录（家目录、文件系统根目录和 `--no-git` 不建仓库），再执行 `git init` 并写入排除清单；已有仓库不重复初始化。
 
 ```text
 # --- agate private tracking start ---
@@ -50,6 +50,7 @@ Agate 遵循**单一事实源（Single Source of Truth, SSOT）**原则：所有
 CLAUDE.md
 TASK.md
 MEMORY.md
+.agate/config.local.toml
 .ignore
 *.agate.bak
 .vscode/
@@ -73,17 +74,18 @@ logs/
 ## 三、 Git Hook 门禁安装与防篡改策略 (M4 规范)
 
 ### 3.1 拦截阶段与职责
-- **`pre-commit` 门禁**：在提交暂存区代码前强制调用 `agate verify --staged`。直接从 Git Index（暂存区）提取待提交文件并通过 `git show :<path>` 针对性审查，毫秒级快速就绪，精准拦截私有密钥、超大文件、机器硬编码绝对路径、未完工占位符及 `vendor/` 污染等违规内容，工作区脏文件不产生误拦；
-- **`pre-push` 物理阻断**：严格阻止 AI 在未经用户指令时执行 `git push` 偷跑代码至远端。在非交互式终端、检测到 Agent/CI 环境变量指纹（含 `CLAUDE_CODE`、`ANTIGRAVITY_IDE`、`CURSOR_VERSION`、`CODEX_VERSION`、`CODEX_SHELL` 等）或检测到 `AGATE_SESSION_CONTEXT` 包含执行者身份（大小写无关匹配 `runner=`/`agent=`）时，唯有显式声明 `ALLOW_AUTOMATED_PUSH=1` 或 `true` 才准予进入全量验证并放行。这道门独立于原生 Hook：会话有效时，原生 Hook 只门禁结构化文件编辑，其余工具直接放行，不解析命令文本。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。
+- **`pre-commit` 门禁**：在提交暂存区代码前强制调用 `agate verify --staged`。直接锁定 Git Index（暂存区）固定 Tree OID 快照执行审计（含双地图暂存校验、不回退工作树）与隔离测试，精准拦截私有密钥、超大文件、机器硬编码绝对路径、未完工占位符及 `vendor/` 污染等违规内容，工作区脏文件不产生误拦；
+- **`pre-push` 物理阻断**：严格阻止 AI 在未经用户指令时执行 `git push` 偷跑代码至远端。在非交互式终端、检测到 Agent/CI 环境变量指纹（含 `CLAUDE_CODE`、`ANTIGRAVITY_IDE`、`CURSOR_VERSION`、`CODEX_VERSION`、`CODEX_SHELL` 等）或检测到 `AGATE_SESSION_CONTEXT` 包含执行者/宿主身份（大小写无关匹配 `runner=`/`editor=`）时，唯有显式声明 `ALLOW_AUTOMATED_PUSH=1` 或 `true` 才准予读取 stdin 待推送引用列表并逐提交调用 `agate verify --commit <oid>` 验证通过后放行。这道门独立于原生 Hook：会话有效时，原生 Hook 只门禁结构化文件编辑，其余工具直接放行，不解析命令文本。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。
 
 ### 3.2 Hook 安装与规约分发防篡改策略
-1. **非破坏性备份**：若检测到开发者已有同名 Hook，必须自动重命名备份（如 `pre-commit.agate.bak`），严禁静默覆盖；
-2. **标记行识别**：写入的脚本必须带有 `# --- agate hook: <type> ---` 专用标识行；
-3. **精准清理还原**：在执行卸载或移除时，仅精准移除由 agate 管理的钩子并还原原备份脚本，完好保留用户自定义钩子；
+1. **非破坏性备份与第三方链式代理**：若检测到开发者已有同名 Hook 或原有 `core.hooksPath`，必须自动备份（如 `pre-commit.agate.bak`）并在 `.agate_hooks_meta.json` 记录原有效目录与代理钩子，通过原目录代理脚本链式保留既有第三方 Hook，严禁静默覆盖；
+2. **标记行识别**：写入的脚本必须带有 `# --- agate hook: <type> ---`（代理脚本为 `# --- agate hook-proxy: <type> ---`）专用标识行；
+3. **精准清理还原**：在执行卸载或移除时，按 `.agate_hooks_meta.json` 精准移除由 agate 管理的钩子与代理脚本并恢复原 `core.hooksPath` 与备份脚本，完好保留用户自定义钩子；
 4. **受管区块合并与原子安全落盘**：向工作区分发规约（如 `AGENTS.md`、`.cursorrules`、`CLAUDE.md` 等）时，统一使用 `<!-- agate:<agent>-rules:start/end -->` 受管区块合并，保留区块外用户原有内容与既有 `.agate.bak`；对已受 Git 跟踪的规则文件（含大小写不敏感文件系统下通过 `os.SameFile` 识别的同名物理文件）须显式传入 `--allow-tracked` 方可更新，并通过临时文件 + `fsync` + `rename` 真原子落盘。
 
-### 3.3 状态可观测性
-- 支持通过 `agate hook status` 结构化查询 `core.hooksPath`、`pre-commit` 与 `pre-push` 托管状态，提供开箱即用的门禁可视看板。
+### 3.3 状态可观测性与原生 Hook 管理
+- 支持通过 `agate hook status` 结构化查询 `core.hooksPath`（支持相对 `core.hooksPath` 跨子目录解析）、`pre-commit` 与 `pre-push` 托管状态，提供开箱即用的门禁可视看板；
+- 支持通过 `agate hook native status` 查看多宿主原生 Hook 装配与阻塞状态，并通过 `agate hook native rollback --host <宿主>` 精准移除 Agate 条目同时保留用户自定义 Hook 条目。
 
 ---
 
@@ -115,7 +117,7 @@ large_file_mb = 20
 install = true
 ```
 
-`agent.targets`、`agent.profiles.<name>`、`guard.strict`、`guard.todo`（`warning`/`error`/`off`）、`guard.absolute_path`（`error`/`warning`/`off`）、`guard.large_file_mb` 和 `hooks.install` 均已全量接入生效；本机私有 `.agate/config.local.toml` 对安全门禁遵循**单调收紧（Monotonic Tightening，只升不降）**，不能放宽团队已启用的安全红线。配置语法错误、未知字段或越界/保留路径会阻止初始化/验证并返回错误。
+`agent.targets`、`agent.profiles.<name>`、`guard.strict`、`guard.todo`（`warning`/`error`/`off`）、`guard.absolute_path`（`error`/`warning`/`off`）、`guard.large_file_mb` 和 `hooks.install` 均已全量接入生效；策略值在解析期通过 `NormalizeGuardPolicy` 统一规范化并拒绝非法配置，`UpsertProfile` 通过文件级互斥锁与原子替换防止并发覆盖；本机私有 `.agate/config.local.toml` 对安全门禁遵循**单调收紧（Monotonic Tightening，只升不降）**，不能放宽团队已启用的安全红线。配置语法错误、未知字段或越界/保留路径会阻止初始化/验证并返回错误。
 
 ---
 
@@ -195,29 +197,31 @@ Agent 向用户交付时，聊天框必须包含类似下述格式的实机物�
 ```
 
 ### 6.3 两振熔断机制协议 (Two-Strike Circuit Breaker)
-1. **物理计数器**：系统在隐形隔离区 `.ai-memory/.verify_streak` 中原子维护连续自检失败的次数（ASCII 格式数字）；
-2. **重置触发**：任意一次自检（含 `--resume-after-break` 恢复自检、`task handover` 与 `task done` 自检）成功获得退出码 `0` 时，计数器文件被原子清理并归零；若恢复自检依然失败，计数器继续累加并保持熔断锁死；
-3. **熔断与红线警示**：当连续失败次数 `>= 2` 时：
+1. **物理计数器与并发锁**：系统在隐形隔离区 `.ai-memory/.verify_streak` 中原子维护连续自检失败的次数（ASCII 格式数字），并由 `.ai-memory/locks/verify-streak.lock` 串行化保护（30s 陈旧锁自动回收，Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试）；
+2. **工具链跳过契约**：自定义自检脚本（`verify.cmd`/`verify.sh`）仅在显式输出 `[SKIP:NO_TOOLCHAIN]` 且退出码为 `3` 时，在非严格模式下视为工具链缺失跳过（严格模式下仍判失败）；
+3. **重置触发**：任意一次自检（含 `--resume-after-break` 恢复自检、`task handover` 与 `task done` 自检）成功获得退出码 `0` 时，计数器文件被原子清理并归零；若恢复自检依然失败，计数器继续累加并保持熔断锁死；
+4. **熔断与红线警示**：当连续失败次数 `>= 2` 时：
    - CLI 强制向终端标准错误/输出打印醒目红色熔断框；
    - Agent 必须将当次轮次标记为最终轮次（`IsFinal=true`），严禁继续盲目猜测与死循环修改代码；
    - 必须主动向用户提交错误堆栈并移交控制权。
 
 ### 6.4 提示词编译、宿主原生 Hook 与诊断状态机标准
-针对 IDE/宿主（如 Cursor）的自动化 Hook 集成与诊断防跳步机制，规范如下协议：
+针对 IDE/宿主的自动化 Hook 集成与诊断防跳步机制，规范如下协议：
 1. **参数与退出码**：
    - 未知/不支持的 `--host` 或 `--event`，或者非法参数组合（如 `--host` 与 `--json` 混用、`--scope` 空白或非法）严格返回退出码 `2` (`[USAGE_ERR]`)；
-   - 宿主原生 Hook 模式下，协议内的业务拦截/拒绝向标准输出输出符合宿主协议的 JSON（如 `{"continue":false,...}` 或 `{"permission":"deny",...}`），诊断提示走 stderr，返回非零退出码（`1`），标准输出绝不倾倒信封正文；
-2. **上下文产物落盘与精确读取印证**：
-   - `beforeSubmitPrompt` 事件中编译信封并落盘至私有目录 `.git/agate/requests/<requestID>.context.md`，同时维护会话级活跃请求指针（`sessions/<hash>.active`）；
-   - `postToolUse` 事件精确校验工具读取路径是否与当前请求对应的 `<requestID>.context.md` 产物相匹配，仅匹配成功时才将交付状态流转为 `observed_read` 并记录 `DeliveryEvidence`；
+   - 宿主原生 Hook 模式下，协议内的业务拦截/拒绝向标准输出输出符合宿主协议的 JSON（如 `{"permission":"deny",...}`、`{"decision":"deny",...}` 或 `hookSpecificOutput`；Windsurf 拒绝走 stderr 与退出码 `2`），诊断提示走 stderr，返回非零退出码（`1` 或 `2`），标准输出绝不倾倒信封正文；
+   - `agate init --native-hooks=require` 遇任何跳过或阻塞即报错阻断，原生 Hook 条目基于稳定受管特征识别（不依赖当前 `PATH` 前缀）；
+2. **上下文产物落盘、OS 会话锁与精确读取印证**：
+   - 原生多宿主会话快照与锁统一隔离于 Git 公共目录 `.git/agate/requests/v2/<host>/<workspace-hash>/`，跨进程会话锁采用 OS 级文件互斥锁（Windows `LockFileEx` / Unix `Flock`）；传统 Cursor 模式同时维护 `.git/agate/requests/<requestID>.context.md` 与 `sessions/<hash>.active`；
+   - `postToolUse` 事件精确校验工具读取路径是否与当前请求对应的上下文产物相匹配，仅匹配成功时才将交付状态流转为 `observed_read` 并记录 `DeliveryEvidence`；
 3. **写入前门禁与诊断连续性**：
-   - 文件编辑（`Write`/`Edit`）在 `preToolUse` 前必须已完成上下文交付，且诊断状态为 `confirmed` 或 `not_applicable`，并经过用户单独的「执行」和已确认文件范围核验。未诊断（`undiagnosed`）或待验证假设（`hypothesis`）阻断文件编辑；
+   - 结构化文件编辑（含 Antigravity `replace_file_content` / `multi_replace_file_content`、Codex 严格解析校验的 `apply_patch` 等）在 `preToolUse` 前必须已完成上下文交付，且诊断状态为 `confirmed` 或 `not_applicable`，并经过用户单独的「执行」和已确认文件范围核验。未诊断（`undiagnosed`）或待验证假设（`hypothesis`）阻断文件编辑；
    - 原生 Hook 只门禁结构化文件编辑（上下文已读、诊断、单独「执行」、轮次和目标路径）。其余工具在会话有效后直接放行，不看命令文本、不看诊断。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。统一流程与旧的 Cursor `preToolUse` 都执行这条规则。该放行不替代上文的 Git `pre-push`。行为见 [多宿主统一 Native Hook 契约](../contexts/context.md#多宿主统一-native-hook-契约)；
 4. **受校验的诊断状态更新**：
-   - 支持通过 `agate prompt --set-diagnosis <status> --request-id <id> --evidence "<文本>"` 进行状态更新；若指定 `confirmed`，必须通过五要素文本结构校验（现象与预期、位置与证据、因果解释、不确定项、方案依据），拦截有 Plan 无原因说明的违规跳步。
+   - 支持通过 `agate prompt --set-diagnosis <status> --request-id <id> --evidence "<文本>"` 同步更新 `agate/requests/v2` 会话快照的诊断状态；若指定 `confirmed`，必须通过五要素文本结构校验（现象与预期、位置与证据、因果解释、不确定项、方案依据），拦截有 Plan 无原因说明的违规跳步；
 5. **Antigravity IDE 2.8.0**：
    - 拒绝时标准输出仅为 `{"decision":"deny","reason":"..."}`，不混入信封正文；
-   - `PostInvocation` 未携带 `response` 时，从 `transcriptPath` 读取 `step_index` 不大于本次 `initialNumSteps` 的最后一条 `PLANNER_RESPONSE`，只从中解析一个 `agate-plan`；
+   - `PostInvocation` 未携带 `response` 时，从 `transcriptPath` 校验 `USER_INPUT` 轮次下界与 `lastUserInput` 防跨轮串状态，读取 `step_index` 不大于本次 `initialNumSteps` 的最后一条 `PLANNER_RESPONSE`，只从中解析一个 `agate-plan`；
    - 确认轮没有 TurnID 时绑定当前快照的 `ActiveTurnID`。没有可信围栏时不登记候选方案，未确认或超出方案文件范围的写入必须拒绝。行为与实机边界见 [Antigravity IDE 原生 Hook](../contexts/context.md#antigravity-ide-原生-hook)。
 
 ---
@@ -225,10 +229,13 @@ Agent 向用户交付时，聊天框必须包含类似下述格式的实机物�
 ## 七、 自包含单文件 HTML 审查报告规范 (Self-contained Transcript)
 
 ### 7.1 审查载体设计规范
-针对人类审查、合规归档与异步复盘场景，`agate export` 与 `agate view` 遵循如下标准：
+针对人类审查、合规归档与异步复盘场景，`agate export`、`agate ci verify [--base <ref>] [--head <ref>]` 与 `agate view` 遵循如下标准：
 1. **零外部网络依赖**：禁止引用外部 CDN 样式、字体或远程脚本，单文件必须内嵌完整 CSS 与轻量 JS，双击即开；
 2. **长文本与日志折叠**：原生使用 `<details>/<summary>` 对任务目标、测试控制台日志、技术契约与 Diff 差异进行层级折叠；
-3. **红绿对比、自动脱敏与安全体检**：高维直观呈现本次改动的 `git diff`（支持暂存区/工作区差异）以及已执行敏感信息脱敏的 Phase 0 7 大安全卡口扫描细节，明确区分“未执行动态测试”与“动态测试未通过”；
+3. **四态检查结论、脱敏与证据绑定**：
+   - 采用 `passed`/`failed`/`blocked`/`skipped` 四态检查结论，明确区分“未执行动态测试”与“动态测试未通过”，并通过 `DiffSource` / `DiffError` 显式区分 Git Diff 采集失败与空差异；
+   - `MaskSensitiveText` 覆盖多行 PEM 私钥块与常见引号密钥脱敏；`Shareable` 模式（含 `agate ci verify`）进一步对敏感文件 Diff 脱敏并限制私有看板与超长日志；
+   - 在报告 `<head>` 注入 `<meta name="agate-evidence" content="...">` 结构化摘要，绑定任务 ID、角色、工作区快照及静态/动态检查状态；
 4. **隐形存储隔离**：默认写入 `.ai-memory/reviews/review-<timestamp>.html`，天然受 `.git/info/exclude` 隐形隔离，保障业务仓库 100% 零污染。
 
 ---
@@ -236,18 +243,18 @@ Agent 向用户交付时，聊天框必须包含类似下述格式的实机物�
 ## 八、 跨 Agent 任务接力与记忆治理规范 (Agate Relay)
 
 ### 8.1 双模任务接力单规范 (TASK.md)
-1. **YAML Frontmatter 状态机**：包含 `task_id`、`title`、`status`、`current_agent`、`next_agent`、`current_role`、`next_role`、`receipt_html`、`snapshot_digest` 与 `updated_at`。各状态转换契约如下：
+1. **YAML Frontmatter 状态机**：包含 `task_id`、`title`、`status`、`current_agent`、`next_agent`、`current_role`、`next_role`、`receipt_html`、`receipt_digest`、`verify_mode`、`snapshot_digest`、`revision` 与 `updated_at`。`ComputeWorkspaceDigest` 纳入 `vendor/` 目录以绑定实际测试构建输入。各状态转换契约如下：
    | 动作命令 | 前置状态 | 目标状态 | 附带动作与副作用 |
    | :--- | :--- | :--- | :--- |
    | `agate task claim` | `TODO` / `HANDOVER_READY` | `CLAIMED` | 抢占创建 `.ai-memory/locks/task.lock`（租约 2 小时，记录 `role` 与 `session_id`），当指定 `--role` 时生成 `.ai-memory/sessions/active-role.md` 会话角色卡 |
-   | `agate task handover` | `CLAIMED` / `IN_PROGRESS` | `HANDOVER_READY` | 强制执行 Phase 0 与动态测试门禁（联动 `guard.strict` 与两振熔断）、绑定代码快照摘要 `snapshot_digest`、编译 HTML 物证并向正文追加交接时间线 |
+   | `agate task handover` | `CLAIMED` / `IN_PROGRESS` | `HANDOVER_READY` | 先只读预检锁/角色/状态（`PreflightHandoverBaseline`），再执行 Phase 0 与动态测试门禁（联动 `guard.strict` 与两振熔断）、在同一锁事务内复核基线与租约代次（失败自动回滚）、绑定 `snapshot_digest`、编译 HTML 物证（含 `receipt_digest`）并向正文追加交接时间线 |
    | `agate task resume` | `HANDOVER_READY` / `BLOCKED` | `IN_PROGRESS` | 核验指定 `next_agent` 与 `next_role` 接棒权限、核对 `snapshot_digest` 代码快照一致性（`test`/`ops` 角色发现快照过期或物证缺失时输出阻塞级复验提示）、继承前任接力四要素、刷新持锁人信息与当前时间戳 |
-   | `agate task done` | `CLAIMED` / `IN_PROGRESS` / `HANDOVER_READY` | `DONE` | 执行全量自检闭环（联动 `guard.strict` 与两振熔断，`ops` 角色强制校验审查物证与最新 `snapshot_digest` 绑定）、解绑并清空互斥锁、打上完成时间戳 |
+   | `agate task done` | `CLAIMED` / `IN_PROGRESS` / `HANDOVER_READY` | `DONE` | 先只读预检锁/角色/状态（`PreflightDoneBaseline`），再执行全量自检闭环（联动 `guard.strict` 与两振熔断；`ops` 角色跳过复验时强制校验前序 HTML SHA-256 及 `<meta name="agate-evidence">` 的任务 ID、角色、快照与 `passed` 状态绑定）、事务复核基线后解绑并清空互斥锁、打上完成时间戳 |
 2. **接力四要素 (Handover Quartet)**：正文必须结构化包含【已完成事项】、【在途断点】、【接棒建议与下一步】以及【暗坑警示】；
 3. **不可篡改流转审计时间线 (Handover Timeline)**：
    - 表头格式：`| 交接时间 | 交接者 (From) | 接棒者 (To) | 审查物证凭单 | 核心备忘批注 |`；
    - 截断与转义防护：解析时严格防御 Markdown 表格对正文“暗坑警示”四要素的污染，备注内 `|` 自动转义为 `\|`；首行统一进行 CRLF 归一化。
-4. **互斥软租约锁与过渡守护**：多 Agent 与同工具多会话施工通过 `.ai-memory/locks/task.lock` 互斥保护（含 `session_id` 隔离，默认 2 小时租约），加锁（`AcquireLock`）与释放锁（`ReleaseLock`）均由 `.task.lock.transition` 原子排他守护（带 30s 自动过期原子重命名自愈），彻底消除并发抢锁与释放竞态；`handover` 与 `done` 强制校验持锁所有权，`DONE` 终态任务严禁重新认领。
+4. **互斥软租约锁与 OS 级过渡守护**：多 Agent 与同工具多会话施工通过 `.ai-memory/locks/task.lock` 互斥保护（含 `session_id` 隔离，默认 2 小时租约），加锁（`AcquireLock`）与释放锁（`ReleaseLock`）均由 `task.lock.transition` 原子排他守护，并配对跨进程 OS 级文件互斥锁 `task.lock.oslock`（Windows `LockFileEx` / Unix `Flock`）与 30s 自动过期原子重命名自愈，彻底消除并发抢锁、释放竞态与陈旧清理忙等；`handover` 与 `done` 强制校验持锁所有权、任务 ID 与租约代次，`DONE` 终态任务严禁重新认领。
 
 ### 8.2 记忆资产分层治理 (Memory Governance)
 1. **L0 任务级临时记忆**：偶发报错、临时网络状态与在途断点仅允许记录于 `TASK.md`，交接或任务归档后自然消亡，严禁全局泛化；
@@ -291,8 +298,8 @@ Jev Skills 是 Agate 之外的可选判断能力，用于为语义模糊的检�
 2. **单调收紧（Monotonic Tightening）**：本机私有 `.agate/config.local.toml` 仅允许收紧安全红线，禁止将团队已启用的 `guard.strict = true` 或 `hooks.install = true` 降级为 `false`，亦禁止降低 `guard.todo` 与 `guard.absolute_path` 的拦截等级。
 
 ### 11.3 窗口级独立视图规范 (`agate workspace`)
-1. **物理存储与零侵入**：视图文件固定生成于 `.ai-memory/workspaces/<target>.code-workspace`，严禁修改团队共享 `.vscode/settings.json` 或删除、移动任何物理规则文件；
-2. **精确过滤边界**：仅在当前工具窗口的 `files.exclude` 与 `search.exclude` 中隐藏其他工具的规则文件路径，保留当前工具规则及 `MAP.md`、`contexts/context.md`、`TASK.md`、`MEMORY.md`，严禁整体隐藏 `.gemini` 或 `.cursor` 目录；
+1. **物理存储、托管归属与零侵入**：视图文件固定生成于 `.ai-memory/workspaces/<target>.code-workspace`，托管文件写入 `agateManaged`/`agateTarget`/`agateDigest` 归属指纹（`apply`/`restore` 遇用户自建或手改文件时保留原文件并报冲突），严禁修改团队共享 `.vscode/settings.json` 或删除、移动任何物理规则文件；
+2. **动态派生与精确过滤边界**：过滤规则清单从 `pkg/agent` 注册表动态生成（覆盖全部扩展内置及自定义档案），仅在当前工具窗口的 `files.exclude` 中隐藏其他工具的规则文件路径，保留当前工具规则及 `MAP.md`、`contexts/context.md`、`TASK.md`、`MEMORY.md`，严禁整体隐藏 `.gemini` 或 `.cursor` 目录；
 3. **显式免责声明**：CLI 必须向用户提示“隐藏仅影响当前窗口展示，不代表停止客户端加载底层物理文件”；对不支持 `.code-workspace` 的纯 CLI 工具（如 `codex`、`claude`）明确降级跳过。
 
 ---
@@ -315,18 +322,18 @@ Jev Skills 是 Agate 之外的可选判断能力，用于为语义模糊的检�
 2. **版本锁定**：强制要求 `v=1`；
 3. **凭据防火墙**：内置高危键名（`token`/`key`/`secret`/`password`/`authorization`/`bearer`/`cookie`）与常见 API 密钥前缀（`sk-`/`ghp_`/`gho_`/`ak_` 等）扫描，命中即整段作废；
 4. **时效与时钟偏移强校验**：强制要求提供 `exp` 过期时间戳（允许指定 `iat`，拒绝 `exp < iat` 时序倒挂与超过 `MaxClockSkew` 的未来签发时间）；
-5. **受控来源白名单与会话隔离**：`src` 仅允许 `terminal`、`ssh`、`extension`、`ide`、`ci` 五类受控来源（拒绝 `unknown`、`custom` 或含路径/特殊字符的伪造来源）；当信封携带 `sid` 且与当前终端现场 `AGATE_SESSION_ID`/`TERM_SESSION_ID` 不一致时立即拒绝；`SessionID` 在 JSON 序列化（`json:"-"`）与 `agate detect --explain` 终端输出中强制脱敏隐藏。
+5. **受控来源白名单与会话隔离**：`src` 仅允许 `terminal`、`ssh`、`extension`、`ide`、`ci` 五类受控来源（缺少 `src`/`source` 字段时归一化为 `unknown`，与 `custom` 或含路径/特殊字符的伪造来源在仲裁与校验阶段同等降级拒绝）；当信封携带 `sid` 且与当前终端现场 `AGATE_SESSION_ID`/`TERM_SESSION_ID` 不一致时立即拒绝；`SessionID` 在 JSON 序列化（`json:"-"`）与 `agate detect --explain` 终端输出中强制脱敏隐藏。
 
 ---
 
 ## 十三、 提示词物理锚定与双轨纠偏门禁规范 (`agate prompt`)
 
 ### 13.1 四源物理现场采集与安全过滤规范
-1. **四源聚合**：`agate prompt` 确定性收集 Git 活跃现场（分支、Commit、脏文件列表与 `.verify_streak` 连续失败计数）、`MAP.md` 关联模块切片、`TASK.md` 非 `DONE` 在途断点（提取接力四要素中的在途断点与下一步建议）以及 `MEMORY.md` 准入卡片（严格按卡片 `生效范围` 精确匹配，严禁准入缺少生效范围的章节或无关模块卡片）；
+1. **四源聚合**：`agate prompt` 确定性收集 Git 活跃现场（分支、Commit、通过 `git --no-optional-locks status --porcelain=v1 -z` 解析的中文/特殊字符与重命名脏文件列表，以及 `.verify_streak` 连续失败计数）、`MAP.md` 关联模块切片、`TASK.md` 非 `DONE` 在途断点（提取接力四要素中的在途断点与下一步建议）以及 `MEMORY.md` 准入卡片（严格按卡片 `生效范围` 精确匹配，严禁准入缺少生效范围的章节或无关模块卡片）；
 2. **候选路径安全过滤**：扫描指令或 `--scope` 中的路径时，强制过滤 URL 协议（`http://`、`file://`、`git@`）、路径穿越（`../`）、绝对路径/Windows 盘符以及非源码后缀的纯中文斜杠词对（如“输入/输出”），并自动剥离孤立的顶层容器目录（`pkg`、`internal`）以防切出全仓所有子包。
 
 ### 13.2 三级锚定置信度与双轨分流规范
-1. **`explicit`（高置信度精确锚定）**：当指令已包含明确文件路径/模块或通过 `-s/--scope` 显式指定时触发。信封自动折叠无关工作区脏文件列表（仅保留脏文件总数摘要），并将 `agate-intent` 第 3 项切换为“收敛模式”（仅核对直接调用方签名与单测，无额外连带影响直接填“无（指令边界已明确）”）；
+1. **`explicit`（高置信度精确锚定）**：当指令已包含明确文件路径/模块或通过 `-s/--scope` 显式指定时触发。信封自动折叠无关工作区脏文件列表（仅保留脏文件总数摘要），并将 `agate-intent` 第 3 项切换为“收敛模式”（仅核对直接调用方签名与单测，无额外连带影响直接填“无（指令边界已明确）”）；内置执行信封同步声明候选方案的 `agate-plan` 登记格式要求；
 2. **`inferred_dirty`（低置信度脏文件推测）**：当指令未指明路径且未启用 `--no-dirty`，仅靠当前 Git 活跃脏文件兜底关联时触发。信封必须标注 `[推测锚定-待核验]` 警示，要求宿主模型核对指令语义与脏文件是否一致，不一致时严禁强行采信；
 3. **`unresolved`（未决待澄清）**：当未命中任何路径且工作区干净（或启用 `--no-dirty`）时触发，引导宿主模型结合上下文与 3-Hop 双地图向用户反问澄清。
 

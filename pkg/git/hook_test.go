@@ -42,9 +42,9 @@ func TestInstallAndUninstallHooks(t *testing.T) {
 		t.Fatalf("读取 core.hooksPath 失败: %v", err)
 	}
 	hooksPath := strings.TrimSpace(string(out))
-	expectedDir := filepath.Join(".git", "custom-hooks")
-	if hooksPath != expectedDir && hooksPath != filepath.ToSlash(expectedDir) {
-		t.Errorf("core.hooksPath 不匹配，预期 %s，实际 %s", expectedDir, hooksPath)
+	expectedDir := filepath.Join(tempDir, ".git", "custom-hooks")
+	if !samePhysicalPath(hooksPath, expectedDir) {
+		t.Errorf("core.hooksPath 不匹配，预期指向 %s，实际 %s", expectedDir, hooksPath)
 	}
 
 	// 检查两个物理脚本文件是否存在

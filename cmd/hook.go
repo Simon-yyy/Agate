@@ -157,10 +157,15 @@ var hookNativeRollbackCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		if err := adapter.RollbackNativeHooks(root, kind); err != nil {
+		removed, err := adapter.RollbackNativeHooksCount(root, kind)
+		if err != nil {
 			return err
 		}
-		cmd.Printf("[+] 已回退 %s 的 Agate 原生 Hook 条目\n", kind)
+		if removed == 0 {
+			cmd.Printf("[!] 未发现 %s 的可回退 Agate 原生 Hook 条目（移除 0 项）\n", kind)
+			return nil
+		}
+		cmd.Printf("[+] 已回退 %s 的 Agate 原生 Hook 条目（移除 %d 项）\n", kind, removed)
 		return nil
 	},
 }

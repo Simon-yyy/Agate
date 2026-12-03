@@ -117,18 +117,26 @@ func (a *ClaudeAdapter) Encode(eventName string, decision NativeDecision) (stdou
 		}
 
 	case "UserPromptSubmit":
+		resp := map[string]any{}
 		if decision.AdditionalContext != "" {
+			resp["hookSpecificOutput"] = map[string]any{
+				"hookEventName":     "UserPromptSubmit",
+				"additionalContext": fmt.Sprintf("Agate 已为本次请求生成上下文。请先读取：%s", decision.AdditionalContext),
+			}
 			stderr = fmt.Sprintf("已为本次提交生成上下文信封: %s", filepath.Base(decision.AdditionalContext))
 		}
 		if decision.Block {
 			stderr = decision.Reason
 		}
-		stdout = []byte("{}")
+		stdout, _ = json.Marshal(resp)
 
 	case "PostToolUse":
 		resp := map[string]any{}
 		if decision.AdditionalContext != "" {
-			resp["additionalContext"] = fmt.Sprintf("Agate 已为本次请求生成上下文。请先读取：%s", decision.AdditionalContext)
+			resp["hookSpecificOutput"] = map[string]any{
+				"hookEventName":     "PostToolUse",
+				"additionalContext": fmt.Sprintf("Agate 已为本次请求生成上下文。请先读取：%s", decision.AdditionalContext),
+			}
 		}
 		stdout, _ = json.Marshal(resp)
 

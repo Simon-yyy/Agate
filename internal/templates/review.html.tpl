@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="agate-evidence" content="task={{.TaskID}};role={{.RelayRole}};snapshot={{.SnapshotDigest}};verify_mode={{.VerifyMode}};static={{.StaticStatus}};dynamic={{.DynamicStatus}};diff_source={{.DiffSource}}">
   <title>Agate 协同审查与物证报告 - {{.ProjectName}}</title>
   <style>
     :root {
@@ -328,6 +329,16 @@
         <div class="meta-label">门禁判定耗时</div>
         <div class="meta-value">{{.TotalDuration}}</div>
       </div>
+      {{if or .TaskID .SnapshotDigest}}
+      <div class="meta-item">
+        <div class="meta-label">任务与角色绑定</div>
+        <div class="meta-value">{{if .TaskID}}{{.TaskID}}{{else}}-{{end}}{{if .RelayRole}} ({{.RelayRole}}){{end}}</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">快照指纹与验证模式</div>
+        <div class="meta-value" style="font-size:12px;word-break:break-all;">{{if .SnapshotDigest}}{{.SnapshotDigest}}{{else}}none{{end}} [{{if .VerifyMode}}{{.VerifyMode}}{{else}}standard{{end}}]</div>
+      </div>
+      {{end}}
     </div>
 
     <!-- 1. 任务目标与方案看板 -->
@@ -353,7 +364,9 @@
         <div class="section-title-wrap">
           <span>🛡️ Phase 0 静态安全红线与代码洁癖审计</span>
         </div>
-        {{if .AuditResult.HasErrors}}
+        {{if eq .StaticStatus "skipped"}}
+        <span class="badge-count" style="font-size: 11px; padding: 2px 8px;">⚪ 已跳过静态审计</span>
+        {{else if or (eq .StaticStatus "failed") (eq .StaticStatus "blocked") .AuditResult.HasErrors}}
         <span class="meta-badge fail" style="font-size: 11px; padding: 2px 8px;">存在阻断项</span>
         {{else if .AuditResult.Violations}}
         <span class="meta-badge" style="font-size: 11px; padding: 2px 8px; background: var(--warn-bg); color: var(--warn);">有警示项</span>
@@ -362,7 +375,14 @@
         {{end}}
       </summary>
       <div class="section-content">
-        {{if .AuditResult.Violations}}
+        {{if eq .StaticStatus "skipped"}}
+        <div style="color: var(--text-muted); font-size: 13px;">（已跳过 Phase 0 静态审计{{if .StaticReason}}：{{.StaticReason}}{{end}}）</div>
+        {{else if .AuditError}}
+        <div class="violation-card ERROR">
+          <div class="violation-title"><span>[ERROR] 静态采集失败</span></div>
+          <div>{{.AuditError}}</div>
+        </div>
+        {{else if .AuditResult.Violations}}
         <div class="audit-grid">
           {{range .AuditResult.Violations}}
           <div class="violation-card {{.Level}}">
@@ -395,15 +415,24 @@
         <div class="section-title-wrap">
           <span>🧪 动态自检与测试套件执行物证</span>
         </div>
-        {{if .TestPassed}}
+        {{if eq .DynamicStatus "passed"}}
         <span class="meta-badge pass" style="font-size: 11px; padding: 2px 8px;">测试通过</span>
-        {{else if or .TestOutput .TestExecuted}}
+        {{else if or (eq .DynamicStatus "failed") (eq .DynamicStatus "blocked")}}
+        <span class="meta-badge fail" style="font-size: 11px; padding: 2px 8px;">❌ 测试未通过</span>
+        {{else if eq .DynamicStatus "skipped"}}
+        <span class="badge-count" style="font-size: 11px; padding: 2px 8px;">⚪ 未执行动态测试</span>
+        {{else if .TestPassed}}
+        <span class="meta-badge pass" style="font-size: 11px; padding: 2px 8px;">测试通过</span>
+        {{else if .TestExecuted}}
         <span class="meta-badge fail" style="font-size: 11px; padding: 2px 8px;">❌ 测试未通过</span>
         {{else}}
         <span class="badge-count" style="font-size: 11px; padding: 2px 8px;">⚪ 未执行动态测试</span>
         {{end}}
       </summary>
       <div class="section-content">
+        {{if .DynamicReason}}
+        <div style="color: var(--text-muted); font-size: 12px; margin-bottom: 8px;">状态说明: {{.DynamicReason}}</div>
+        {{end}}
         {{if .TestOutput}}
         <pre class="console-block">{{.TestOutput}}</pre>
         {{else}}
@@ -418,17 +447,22 @@
         <div class="section-title-wrap">
           <span>🔍 代码变更差异对比 (Git Diff)</span>
         </div>
-        <span class="badge-count">{{if .IsStaged}}暂存区 (Staged){{else}}工作区 (Working Tree){{end}}</span>
+        <span class="badge-count">{{if .DiffSource}}{{.DiffSource}}{{else if .IsStaged}}暂存区 (Staged){{else}}工作区 (Working Tree){{end}}</span>
       </summary>
       <div class="section-content">
-        {{if .GitDiffLines}}
+        {{if .DiffError}}
+        <div class="violation-card ERROR">
+          <div class="violation-title"><span>[ERROR] Git Diff 采集失败</span></div>
+          <div>{{.DiffError}}</div>
+        </div>
+        {{else if .GitDiffLines}}
         <div class="diff-container">
           {{range .GitDiffLines}}
           <div class="diff-line {{.Type}}">{{.Content}}</div>
           {{end}}
         </div>
         {{else}}
-        <div style="color: var(--text-muted); font-size: 13px;">（无本地改动代码 Diff，工作区与暂存区干净）</div>
+        <div style="color: var(--text-muted); font-size: 13px;">（{{if .DiffSource}}{{.DiffSource}}：{{end}}无代码差异）</div>
         {{end}}
       </div>
     </details>

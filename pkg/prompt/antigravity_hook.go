@@ -80,6 +80,9 @@ func (a *AntigravityAdapter) Decode(eventName string, payload []byte) (NativeEve
 	case "PreToolUse":
 		event.Kind = NativeEventBeforeTool
 		action, targets, command := classifyToolAction(body.ToolCall.Name, body.ToolCall.Args)
+		if isAntigravityEditTool(body.ToolCall.Name) {
+			action = NativeActionEdit
+		}
 		event.Action = action
 		event.Command = command
 		if len(targets) == 0 {
@@ -185,6 +188,15 @@ func antigravityToolSucceeded(body antigravityEventBody) bool {
 	return true
 }
 
+func isAntigravityEditTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "replace_file_content", "multi_replace_file_content":
+		return true
+	default:
+		return isNativeFileWrite(name)
+	}
+}
+
 func antigravityModelReply(body antigravityEventBody) string {
 	if strings.TrimSpace(body.Response) != "" {
 		return body.Response
@@ -194,40 +206,75 @@ func antigravityModelReply(body antigravityEventBody) string {
 	if !ok || path == "" {
 		return ""
 	}
-	return antigravityPlannerContent(path, limit)
+	return antigravityPlannerContent(path, limit, body.LastUserInput)
 }
 
-func antigravityPlannerContent(path string, maxStep int) string {
+func antigravityPlannerContent(path string, maxStep int, expectedUserInput string) string {
 	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer file.Close()
 
+	type transcriptStep struct {
+		StepIndex int    `json:"step_index"`
+		Source    string `json:"source"`
+		Type      string `json:"type"`
+		Content   string `json:"content"`
+	}
+
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	latest := ""
+	var steps []transcriptStep
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var step struct {
-			StepIndex int    `json:"step_index"`
-			Source    string `json:"source"`
-			Type      string `json:"type"`
-			Content   string `json:"content"`
-		}
-		if json.Unmarshal(line, &step) != nil {
+		var step transcriptStep
+		if json.Unmarshal(line, &step) != nil || step.StepIndex > maxStep {
 			continue
 		}
-		if step.Source != "MODEL" || step.Type != "PLANNER_RESPONSE" || step.StepIndex > maxStep {
+		steps = append(steps, step)
+	}
+	if scanner.Err() != nil {
+		return ""
+	}
+
+	// 找到不大于 maxStep 的最后一个用户输入边界，防止把上一轮旧回复串入当前尚未回复的新轮
+	minUserStep := -1
+	lastUserContent := ""
+	for _, step := range steps {
+		if step.Type == "USER_INPUT" || step.Source == "USER_EXPLICIT" {
+			if step.StepIndex >= minUserStep {
+				minUserStep = step.StepIndex
+				lastUserContent = strings.TrimSpace(step.Content)
+			}
+		}
+	}
+	if minUserStep < 0 {
+		return ""
+	}
+	if strings.TrimSpace(expectedUserInput) != "" && (lastUserContent == "" || lastUserContent != strings.TrimSpace(expectedUserInput)) {
+		return ""
+	}
+
+	latest := ""
+	latestIdx := -1
+	for _, step := range steps {
+		if step.Source != "MODEL" || step.Type != "PLANNER_RESPONSE" {
+			continue
+		}
+		if minUserStep >= 0 && step.StepIndex <= minUserStep {
 			continue
 		}
 		if strings.TrimSpace(step.Content) == "" {
 			continue
 		}
-		latest = step.Content
+		if step.StepIndex >= latestIdx {
+			latestIdx = step.StepIndex
+			latest = step.Content
+		}
 	}
 	return latest
 }

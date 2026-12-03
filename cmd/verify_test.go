@@ -211,7 +211,10 @@ func TestVerifyCmdFailsWhenReportCannotBeWritten(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tempDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tempDir, ".ai-memory"), []byte("not-a-directory"), 0644); err != nil {
+	if err := os.MkdirAll(filepath.Join(tempDir, ".ai-memory"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, ".ai-memory", "reviews"), []byte("not-a-directory"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	rootCmd.SetArgs([]string{"verify", "--report"})

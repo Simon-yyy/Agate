@@ -182,35 +182,8 @@ var taskHandoverCmd = &cobra.Command{
 			return err
 		}
 
-		cmd.Printf("\033[94m[agate task] [%s] 正在准备交接并编译可核验物证...\033[0m\n", agent)
-
-		var testPassed = true
-		var testOutput = ""
-		if !flagTaskSkipVerify {
-			if verifyFailureStreak(workDir) >= 2 {
-				return fmt.Errorf("两振熔断已开启：请由人类确认修复后使用 agate verify --resume-after-break 恢复自检")
-			}
-			cmd.Printf("  [1/2] 调度动态自检套件与安全门禁...\n")
-			auditResult := guard.RunPreflightAudit(workDir)
-			if auditResult.HasErrors() {
-				auditResult.PrintReport()
-				streak := recordVerifyFailure(workDir)
-				printCircuitBreakerWarning(cmd.OutOrStdout(), streak)
-				return fmt.Errorf("交接拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
-			}
-			passed, summary, err := runDynamicTests(workDir, cfg.Guard.Strict)
-			if err != nil || !passed {
-				streak := recordVerifyFailure(workDir)
-				printCircuitBreakerWarning(cmd.OutOrStdout(), streak)
-				return fmt.Errorf("交接拒绝: 动态自检未通过 (%s)", summary)
-			}
-			testPassed = passed
-			testOutput = summary
-		} else {
-			cmd.Printf("  \033[93m[提示] 启用 --skip-verify 跳过动态自检\033[0m\n")
-		}
-
-		manifest, reportPath, err := relay.HandoverTask(relay.HandoverOptions{
+		// 只读前置校验状态机、租约归属与角色绑定：未通过前绝不执行动态测试或改变熔断计数
+		handoverOpts := relay.HandoverOptions{
 			RootDir:      workDir,
 			CurrentAgent: agent,
 			NextAgent:    flagTaskNextAgent,
@@ -219,14 +192,66 @@ var taskHandoverCmd = &cobra.Command{
 			Note:         flagTaskNote,
 			SkipVerify:   flagTaskSkipVerify,
 			Force:        flagTaskForce,
-			TestPassed:   testPassed,
-			TestOutput:   testOutput,
-		})
+		}
+		baseline, err := relay.PreflightHandoverBaseline(handoverOpts)
+		if err != nil {
+			return fmt.Errorf("交接前置校验失败: %w", err)
+		}
+		handoverOpts.Baseline = baseline
+
+		cmd.Printf("\033[94m[agate task] [%s] 正在准备交接并编译可核验物证...\033[0m\n", agent)
+
+		preDigest := relay.ComputeWorkspaceDigest(workDir)
+		var testPassed = false
+		var testExecuted = false
+		var testOutput = ""
+		if !flagTaskSkipVerify {
+			streak, streakErr := verifyFailureStreakE(workDir)
+			if streakErr != nil {
+				return streakErr
+			}
+			if streak >= 2 {
+				return fmt.Errorf("两振熔断已开启：请由人类确认修复后使用 agate verify --resume-after-break 恢复自检")
+			}
+			cmd.Printf("  [1/2] 调度动态自检套件与安全门禁...\n")
+			auditResult := guard.RunPreflightAudit(workDir)
+			if auditResult.HasErrors() {
+				auditResult.PrintReport()
+				newStreak, recErr := recordVerifyFailureE(workDir)
+				if recErr != nil {
+					return recErr
+				}
+				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
+				return fmt.Errorf("交接拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
+			}
+			outcome := runDynamicTestsWithOutcome(workDir, cfg.Guard.Strict)
+			if outcome.Err != nil || !outcome.Passed {
+				newStreak, recErr := recordVerifyFailureE(workDir)
+				if recErr != nil {
+					return recErr
+				}
+				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
+				return fmt.Errorf("交接拒绝: 动态自检未通过 (%s)", outcome.Summary)
+			}
+			testExecuted = !outcome.Skipped
+			testPassed = outcome.Passed
+			testOutput = outcome.Summary
+		} else {
+			cmd.Printf("  \033[93m[提示] 启用 --skip-verify 跳过动态自检\033[0m\n")
+		}
+
+		handoverOpts.TestPassed = testPassed
+		handoverOpts.TestExecuted = testExecuted
+		handoverOpts.TestOutput = testOutput
+		handoverOpts.PreVerifyDigest = preDigest
+		manifest, reportPath, err := relay.HandoverTask(handoverOpts)
 		if err != nil {
 			return fmt.Errorf("任务交接失败: %w", err)
 		}
 		if !flagTaskSkipVerify {
-			recordVerifySuccess(workDir)
+			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
+				return clrErr
+			}
 		}
 
 		cmd.Printf("  \033[92m[✓] 任务交接就绪！状态已流转为 [HANDOVER_READY]\033[0m\n")
@@ -311,49 +336,74 @@ var taskDoneCmd = &cobra.Command{
 			return err
 		}
 
-		cmd.Printf("\033[94m[agate task] [%s] 正在执行任务终态自检与归档...\033[0m\n", agent)
-
-		var testPassed = true
-		var testOutput = ""
-		if !flagTaskSkipVerify {
-			if verifyFailureStreak(workDir) >= 2 {
-				return fmt.Errorf("两振熔断已开启：请由人类确认修复后使用 agate verify --resume-after-break 恢复自检")
-			}
-			cmd.Printf("  [1/2] 调度终态动态测试套件与安全门禁...\n")
-			auditResult := guard.RunPreflightAudit(workDir)
-			if auditResult.HasErrors() {
-				auditResult.PrintReport()
-				streak := recordVerifyFailure(workDir)
-				printCircuitBreakerWarning(cmd.OutOrStdout(), streak)
-				return fmt.Errorf("交付被拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
-			}
-			passed, summary, err := runDynamicTests(workDir, cfg.Guard.Strict)
-			if err != nil || !passed {
-				streak := recordVerifyFailure(workDir)
-				printCircuitBreakerWarning(cmd.OutOrStdout(), streak)
-				return fmt.Errorf("交付被拒绝: 动态自检未通过 (%s)", summary)
-			}
-			testPassed = passed
-			testOutput = summary
-		} else {
-			cmd.Printf("  \033[93m[提示] 启用 --skip-verify 跳过动态自检\033[0m\n")
-		}
-
-		manifest, reportPath, err := relay.DoneTask(relay.HandoverOptions{
+		// 只读前置校验状态机、租约归属与角色绑定：未通过前绝不执行动态测试或改变熔断计数
+		doneOpts := relay.HandoverOptions{
 			RootDir:      workDir,
 			CurrentAgent: agent,
 			CurrentRole:  flagTaskRole,
 			Note:         flagTaskNote,
 			SkipVerify:   flagTaskSkipVerify,
 			Force:        flagTaskForce,
-			TestPassed:   testPassed,
-			TestOutput:   testOutput,
-		})
+		}
+		baseline, err := relay.PreflightDoneBaseline(doneOpts)
+		if err != nil {
+			return fmt.Errorf("任务归档前置校验失败: %w", err)
+		}
+		doneOpts.Baseline = baseline
+
+		cmd.Printf("\033[94m[agate task] [%s] 正在执行任务终态自检与归档...\033[0m\n", agent)
+
+		preDigest := relay.ComputeWorkspaceDigest(workDir)
+		var testPassed = false
+		var testExecuted = false
+		var testOutput = ""
+		if !flagTaskSkipVerify {
+			streak, streakErr := verifyFailureStreakE(workDir)
+			if streakErr != nil {
+				return streakErr
+			}
+			if streak >= 2 {
+				return fmt.Errorf("两振熔断已开启：请由人类确认修复后使用 agate verify --resume-after-break 恢复自检")
+			}
+			cmd.Printf("  [1/2] 调度终态动态测试套件与安全门禁...\n")
+			auditResult := guard.RunPreflightAudit(workDir)
+			if auditResult.HasErrors() {
+				auditResult.PrintReport()
+				newStreak, recErr := recordVerifyFailureE(workDir)
+				if recErr != nil {
+					return recErr
+				}
+				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
+				return fmt.Errorf("交付被拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
+			}
+			outcome := runDynamicTestsWithOutcome(workDir, cfg.Guard.Strict)
+			if outcome.Err != nil || !outcome.Passed {
+				newStreak, recErr := recordVerifyFailureE(workDir)
+				if recErr != nil {
+					return recErr
+				}
+				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
+				return fmt.Errorf("交付被拒绝: 动态自检未通过 (%s)", outcome.Summary)
+			}
+			testExecuted = !outcome.Skipped
+			testPassed = outcome.Passed
+			testOutput = outcome.Summary
+		} else {
+			cmd.Printf("  \033[93m[提示] 启用 --skip-verify 跳过动态自检\033[0m\n")
+		}
+
+		doneOpts.TestPassed = testPassed
+		doneOpts.TestExecuted = testExecuted
+		doneOpts.TestOutput = testOutput
+		doneOpts.PreVerifyDigest = preDigest
+		manifest, reportPath, err := relay.DoneTask(doneOpts)
 		if err != nil {
 			return fmt.Errorf("任务归档失败: %w", err)
 		}
 		if !flagTaskSkipVerify {
-			recordVerifySuccess(workDir)
+			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
+				return clrErr
+			}
 		}
 
 		cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]\033[0m\n")

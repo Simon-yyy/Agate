@@ -4,6 +4,7 @@ package config
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -11,8 +12,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"agate/pkg/agent"
+	"agate/pkg/harness"
 )
 
 const (
@@ -142,13 +146,13 @@ func LoadMerged(root, homeDir string) (Config, string, error) {
 		return cfg, "", nil
 	}
 	if cfg.Guard.Todo != "" {
-		cfg.Warnings = append(cfg.Warnings, "guard.todo 已读取，当前版本暂未改变 TODO 审计行为")
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("guard.todo 策略已生效: %s", cfg.Guard.Todo))
 	}
 	if cfg.Guard.AbsolutePath != "" {
-		cfg.Warnings = append(cfg.Warnings, "guard.absolute_path 已读取，当前版本暂未改变绝对路径审计行为")
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("guard.absolute_path 策略已生效: %s", cfg.Guard.AbsolutePath))
 	}
 	if cfg.Guard.LargeFileMB > 0 {
-		cfg.Warnings = append(cfg.Warnings, "guard.large_file_mb 已读取，当前版本暂未改变大文件审计阈值")
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("guard.large_file_mb 策略已生效: %d MB", cfg.Guard.LargeFileMB))
 	}
 	return cfg, strings.Join(loadedPaths, ", "), nil
 }
@@ -209,15 +213,29 @@ func parseLayerReader(r io.Reader, path, scope string) (layerData, error) {
 }
 
 func policyRank(val string) int {
-	base := strings.ToLower(strings.TrimSpace(val))
-	if idx := strings.IndexByte(base, '#'); idx >= 0 {
-		base = strings.TrimSpace(base[:idx])
+	norm, err := NormalizeGuardPolicy("policy", val)
+	if err != nil {
+		return 0
 	}
-	switch base {
+	switch norm {
 	case "error":
 		return 2
-	case "warning", "warn":
+	case "warning":
 		return 1
+	default:
+		return 0
+	}
+}
+
+func effectivePolicyRank(field, currentVal string) int {
+	if strings.TrimSpace(currentVal) != "" {
+		return policyRank(currentVal)
+	}
+	switch field {
+	case "todo":
+		return policyRank("warning")
+	case "absolute_path":
+		return policyRank("error")
 	default:
 		return 0
 	}
@@ -269,14 +287,14 @@ func mergeLayer(cfg *Config, layer layerData) error {
 			}
 		}
 		if layer.hasTodo {
-			if policyRank(layer.todo) < policyRank(cfg.Guard.Todo) {
+			if policyRank(layer.todo) < effectivePolicyRank("todo", cfg.Guard.Todo) {
 				cfg.Warnings = append(cfg.Warnings, "config.local.toml 不能降低安全门禁 guard.todo 级别，已保持原配置")
 			} else {
 				cfg.Guard.Todo = layer.todo
 			}
 		}
 		if layer.hasAbsolutePath {
-			if policyRank(layer.absolutePath) < policyRank(cfg.Guard.AbsolutePath) {
+			if policyRank(layer.absolutePath) < effectivePolicyRank("absolute_path", cfg.Guard.AbsolutePath) {
 				cfg.Warnings = append(cfg.Warnings, "config.local.toml 不能降低安全门禁 guard.absolute_path 级别，已保持原配置")
 			} else {
 				cfg.Guard.AbsolutePath = layer.absolutePath
@@ -387,21 +405,27 @@ func applyToLayer(layer *layerData, section, key, raw string) error {
 			layer.hasStrict = true
 			return nil
 		case "todo":
-			if err := parseString(raw, &layer.todo); err != nil {
+			rawVal := ""
+			if err := parseString(raw, &rawVal); err != nil {
 				return err
 			}
-			if err := validateGuardPolicy("todo", layer.todo); err != nil {
+			norm, err := NormalizeGuardPolicy("todo", rawVal)
+			if err != nil {
 				return err
 			}
+			layer.todo = norm
 			layer.hasTodo = true
 			return nil
 		case "absolute_path":
-			if err := parseString(raw, &layer.absolutePath); err != nil {
+			rawVal := ""
+			if err := parseString(raw, &rawVal); err != nil {
 				return err
 			}
-			if err := validateGuardPolicy("absolute_path", layer.absolutePath); err != nil {
+			norm, err := NormalizeGuardPolicy("absolute_path", rawVal)
+			if err != nil {
 				return err
 			}
+			layer.absolutePath = norm
 			layer.hasAbsolutePath = true
 			return nil
 		case "large_file_mb":
@@ -464,7 +488,49 @@ func formatProfileSection(name string, p agent.Profile) string {
 	return b.String()
 }
 
-// UpsertProfile 校验并以规范 TOML 区块写入或更新指定配置文件中的工具档案。
+var configWriteMu sync.Mutex
+
+func acquireConfigFileLock(filePath string) (func(), error) {
+	configWriteMu.Lock()
+	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+		configWriteMu.Unlock()
+		return nil, fmt.Errorf("创建配置目录失败: %w", err)
+	}
+	lockPath := filePath + ".lock"
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() {
+				_ = os.Remove(lockPath)
+				configWriteMu.Unlock()
+			}, nil
+		}
+		if !os.IsExist(err) {
+			configWriteMu.Unlock()
+			return nil, fmt.Errorf("创建配置文件锁失败: %w", err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			stale := fmt.Sprintf("%s.stale.%d", lockPath, time.Now().UnixNano())
+			if os.Rename(lockPath, stale) == nil {
+				_ = os.Remove(stale)
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			configWriteMu.Unlock()
+			return nil, fmt.Errorf("获取配置文件写锁超时: %s", lockPath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+var beforeConfigAtomicWriteHook func(targetPath string)
+
+// UpsertProfile 校验并在文件级互斥锁下以原子替换方式写入或更新指定配置文件中的工具档案。
+// 若目标路径为符号链接，则解析写入其真实目标文件而不替换符号链接本身；落盘前复核外部并发修改。
 func UpsertProfile(filePath, name string, profile agent.Profile) error {
 	validated, err := agent.Profiles(map[string]agent.Profile{name: profile})
 	if err != nil {
@@ -474,13 +540,35 @@ func UpsertProfile(filePath, name string, profile agent.Profile) error {
 	sectionHeader := "[agent.profiles." + name + "]"
 	block := formatProfileSection(name, cleanProfile)
 
-	existingBytes, readErr := os.ReadFile(filePath)
-	if readErr != nil && !os.IsNotExist(readErr) {
-		return fmt.Errorf("读取配置文件 %s 失败: %w", filePath, readErr)
+	writePath := filePath
+	if linfo, lerr := os.Lstat(filePath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		resolved, rerr := filepath.EvalSymlinks(filePath)
+		if rerr != nil {
+			return fmt.Errorf("解析配置文件符号链接目标失败 [%s]: %w", filePath, rerr)
+		}
+		writePath = resolved
 	}
 
+	unlock, lockErr := acquireConfigFileLock(writePath)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
+
+	var perm os.FileMode = 0644
+	if info, statErr := os.Stat(writePath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+
+	existingBytes, readErr := os.ReadFile(writePath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return fmt.Errorf("读取配置文件 %s 失败: %w", writePath, readErr)
+	}
+	existedBefore := !os.IsNotExist(readErr)
+	origHash := sha256.Sum256(existingBytes)
+
 	var updated string
-	if os.IsNotExist(readErr) || len(bytes.TrimSpace(existingBytes)) == 0 {
+	if !existedBefore || len(bytes.TrimSpace(existingBytes)) == 0 {
 		updated = block
 	} else {
 		text := strings.ReplaceAll(string(existingBytes), "\r\n", "\n")
@@ -516,26 +604,47 @@ func UpsertProfile(filePath, name string, profile agent.Profile) error {
 		}
 	}
 
-	if _, err := parseLayerReader(strings.NewReader(updated), filePath, "project"); err != nil {
+	if _, err := parseLayerReader(strings.NewReader(updated), writePath, "project"); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
-		return fmt.Errorf("创建配置目录失败: %w", err)
+
+	if beforeConfigAtomicWriteHook != nil {
+		beforeConfigAtomicWriteHook(writePath)
 	}
-	return os.WriteFile(filePath, []byte(updated), 0644)
+	curBytes, curErr := os.ReadFile(writePath)
+	if existedBefore {
+		if curErr != nil || sha256.Sum256(curBytes) != origHash {
+			return fmt.Errorf("并发冲突：配置文件 %s 在写入前已被外部修改，已中止覆盖", writePath)
+		}
+	} else if curErr == nil {
+		return fmt.Errorf("并发冲突：配置文件 %s 在写入前已被外部创建，已中止覆盖", writePath)
+	} else if !os.IsNotExist(curErr) {
+		return fmt.Errorf("校验配置文件状态失败 [%s]: %w", writePath, curErr)
+	}
+
+	return harness.WriteFileAtomic(writePath, []byte(updated), perm)
+}
+
+// NormalizeGuardPolicy 在解析期将策略取值一次规范化为标准值，拒绝不支持的写法或含未剥离符号的值。
+func NormalizeGuardPolicy(field, value string) (string, error) {
+	base := strings.ToLower(strings.TrimSpace(value))
+	switch base {
+	case "":
+		return "", nil
+	case "warning", "warn":
+		return "warning", nil
+	case "error":
+		return "error", nil
+	case "off", "ignore":
+		return "off", nil
+	default:
+		return "", fmt.Errorf("guard.%s 仅支持 warning/warn、error 或 off/ignore（包含非法配置值）", field)
+	}
 }
 
 func validateGuardPolicy(field, value string) error {
-	base := strings.ToLower(strings.TrimSpace(value))
-	if idx := strings.IndexByte(base, '#'); idx >= 0 {
-		base = strings.TrimSpace(base[:idx])
-	}
-	switch base {
-	case "", "warning", "warn", "error", "off", "ignore":
-		return nil
-	default:
-		return fmt.Errorf("guard.%s 仅支持 warning/warn、error 或 off/ignore（包含非法配置值）", field)
-	}
+	_, err := NormalizeGuardPolicy(field, value)
+	return err
 }
 
 func parseString(raw string, out *string) error {

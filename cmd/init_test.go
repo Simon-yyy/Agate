@@ -349,3 +349,119 @@ func TestInitCollectsOnceAndPreviewsDetectedEditor(t *testing.T) {
 		t.Fatalf("不同宿主冲突应阻断，err=%v", err)
 	}
 }
+
+func chdirTemp(t *testing.T, dir string) {
+	t.Helper()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
+}
+
+func TestInitCreatesGitRepoAndExcludeWhenMissing(t *testing.T) {
+	root := t.TempDir()
+	chdirTemp(t, root)
+	cmd := newInitCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-t", "cursor", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("空目录 init 失败: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		t.Fatalf("未创建仓库: %v", err)
+	}
+	exclude, err := os.ReadFile(filepath.Join(root, ".git", "info", "exclude"))
+	if err != nil || !strings.Contains(string(exclude), "TASK.md") {
+		t.Fatalf("排除清单未写入: %v", err)
+	}
+	if !strings.Contains(out.String(), "已初始化 Git 仓库") {
+		t.Fatalf("缺少建库提示:\n%s", out.String())
+	}
+}
+
+func TestInitDoesNotReinitializeExistingRepo(t *testing.T) {
+	root := t.TempDir()
+	chdirTemp(t, root)
+	if out, err := exec.Command("git", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init 失败: %v %s", err, out)
+	}
+	cmd := newInitCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-t", "cursor", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("已有仓库 init 失败: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "已初始化 Git 仓库") {
+		t.Fatalf("已有仓库被再次初始化:\n%s", out.String())
+	}
+}
+
+func TestInitDoesNotNestRepoInSubdirectory(t *testing.T) {
+	parent := t.TempDir()
+	if out, err := exec.Command("git", "init", parent).CombinedOutput(); err != nil {
+		t.Fatalf("git init 失败: %v %s", err, out)
+	}
+	sub := filepath.Join(parent, "sub")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	chdirTemp(t, sub)
+	cmd := newInitCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-t", "cursor", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("子目录 init 失败: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(sub, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("子目录套出了新仓库: %v", err)
+	}
+	if strings.Contains(out.String(), "已初始化 Git 仓库") {
+		t.Fatalf("父仓库子目录不应新建仓库:\n%s", out.String())
+	}
+}
+
+func TestInitDryRunAndNoGitDoNotCreateRepository(t *testing.T) {
+	dry := t.TempDir()
+	chdirTemp(t, dry)
+	dryCmd := newInitCommand()
+	var dryOut bytes.Buffer
+	dryCmd.SetOut(&dryOut)
+	dryCmd.SetErr(&dryOut)
+	dryCmd.SetArgs([]string{"-t", "cursor", "--dry-run"})
+	if err := dryCmd.Execute(); err != nil {
+		t.Fatalf("预览失败: %v\n%s", err, dryOut.String())
+	}
+	if !strings.Contains(dryOut.String(), "将执行 git init") {
+		t.Fatalf("预览未说明将建库:\n%s", dryOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(dry, ".git")); !os.IsNotExist(err) {
+		t.Fatal("预览创建了仓库")
+	}
+
+	plain := t.TempDir()
+	chdirTemp(t, plain)
+	cmd := newInitCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-t", "cursor", "--no-git", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--no-git 失败: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(plain, "MAP.md")); err != nil {
+		t.Fatalf("--no-git 未写地图: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(plain, ".git")); !os.IsNotExist(err) {
+		t.Fatal("--no-git 创建了仓库")
+	}
+}

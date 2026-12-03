@@ -32,13 +32,23 @@ func TestStripInlineCommentPreservesHashInString(t *testing.T) {
 	if err := os.Mkdir(path, 0755); err != nil {
 		t.Fatal(err)
 	}
-	content := "[guard]\ntodo = \"warning#keep\" # trailing comment\n"
+	// 合法字符串字段（如档案来源说明）中的 # 必须保留，行尾注释被剥离
+	content := "[agent.profiles.demo]\npath = \".demo/rules.md\"\nformat = \"markdown\"\nconfirmed = true\nsource = \"notes#keep\" # trailing comment\nversion = \"1.0\"\n"
 	if err := os.WriteFile(filepath.Join(path, "config.toml"), []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, _, err := Load(root)
-	if err != nil || cfg.Guard.Todo != "warning#keep" {
+	if err != nil || cfg.Agent.Profiles["demo"].Source != "notes#keep" {
 		t.Fatalf("字符串中的井号不应被截断: %#v, err=%v", cfg, err)
+	}
+
+	// guard.todo 中的 "warning#keep" 属于非法写法，必须直接拒绝而非截断放行
+	badContent := "[guard]\ntodo = \"warning#keep\" # trailing comment\n"
+	if err := os.WriteFile(filepath.Join(path, "config.toml"), []byte(badContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Load(root); err == nil {
+		t.Fatalf("guard.todo 包含 # 的非法值必须被拒绝")
 	}
 }
 

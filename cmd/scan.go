@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"agate/pkg/harness"
@@ -20,7 +21,10 @@ type ProjectTopology struct {
 	TechStack []string
 	PortInfo  map[string]string
 	Services  []string
+	Warnings  []string
 }
+
+var scanPortRegex = regexp.MustCompile(`(?i)(?:^|[\s{,])['"]?(?:server\.port|port)['"]?\s*[:=]\s*['"]?(\d{1,5})['"]?(?:\s*(?:#|//|,|}|$))`)
 
 var scanCmd = &cobra.Command{
 	Use:   "scan",
@@ -55,6 +59,12 @@ var scanCmd = &cobra.Command{
 			sort.Strings(files)
 			for _, file := range files {
 				fmt.Printf("  - %-25s -> %s\n", file, topo.PortInfo[file])
+			}
+		}
+		if len(topo.Warnings) > 0 {
+			fmt.Println("\n【读取告警】")
+			for _, w := range topo.Warnings {
+				fmt.Printf("  - %s\n", w)
 			}
 		}
 
@@ -92,20 +102,32 @@ func scanProject() *ProjectTopology {
 		topo.TechStack = append(topo.TechStack, "Python 数据处理 / 脚本体系")
 	}
 
-	// 2. 扫描端口定义 (正则快速匹配常见配置)
-	portRegex := regexp.MustCompile(`(?i)(?:server\.port|port)\s*[:=]\s*(\d+)`)
-
+	// 2. 扫描端口定义（固定键名边界与合法端口号 1..65535，区分无声明与读取失败）
 	configCandidates := []string{
 		"application.yml", "application.yaml", "application.properties",
 		"vite.config.ts", "vite.config.js", ".env", ".env.local",
 	}
 
-	for _, cand := range configCandidates {
-		if _, err := os.Stat(cand); err == nil {
-			if port := extractPortFromFile(cand, portRegex); port != "" {
-				topo.PortInfo[cand] = "端口 " + port
+	scanCandidate := func(path string) {
+		if _, err := os.Stat(path); err != nil {
+			if !os.IsNotExist(err) {
+				topo.Warnings = append(topo.Warnings, fmt.Sprintf("检查配置文件 %s 状态失败: %v", filepath.ToSlash(path), err))
 			}
+			return
 		}
+		ports, err := extractPortsFromFile(path, scanPortRegex)
+		slash := filepath.ToSlash(path)
+		if err != nil {
+			topo.Warnings = append(topo.Warnings, fmt.Sprintf("读取配置文件 %s 失败: %v", slash, err))
+			return
+		}
+		if len(ports) > 0 {
+			topo.PortInfo[slash] = "端口 " + strings.Join(ports, ", ")
+		}
+	}
+
+	for _, cand := range configCandidates {
+		scanCandidate(cand)
 	}
 
 	// 递归浅层检索一级子目录配置
@@ -113,12 +135,7 @@ func scanProject() *ProjectTopology {
 	for _, entry := range entries {
 		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") && entry.Name() != "node_modules" && entry.Name() != "vendor" {
 			for _, cand := range configCandidates {
-				subPath := filepath.Join(entry.Name(), cand)
-				if _, err := os.Stat(subPath); err == nil {
-					if port := extractPortFromFile(subPath, portRegex); port != "" {
-						topo.PortInfo[filepath.ToSlash(subPath)] = "端口 " + port
-					}
-				}
+				scanCandidate(filepath.Join(entry.Name(), cand))
 			}
 		}
 	}
@@ -126,24 +143,79 @@ func scanProject() *ProjectTopology {
 	return topo
 }
 
-func extractPortFromFile(path string, re *regexp.Regexp) string {
+func stripInlinePortComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle || inDouble {
+			continue
+		}
+		if ch == '#' {
+			return strings.TrimSpace(line[:i])
+		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return line
+}
+
+func extractPortsFromFile(path string, re *regexp.Regexp) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return nil, err
 	}
 	defer f.Close()
 
+	var ports []string
+	seen := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
-		if matches := re.FindStringSubmatch(line); len(matches) > 1 {
-			return matches[1]
+		cleanLine := stripInlinePortComment(line)
+		if cleanLine == "" {
+			continue
+		}
+		for _, matches := range re.FindAllStringSubmatch(cleanLine, -1) {
+			if len(matches) <= 1 {
+				continue
+			}
+			val := matches[1]
+			num, convErr := strconv.Atoi(val)
+			if convErr != nil || num < 1 || num > 65535 {
+				continue
+			}
+			if !seen[val] {
+				seen[val] = true
+				ports = append(ports, val)
+			}
 		}
 	}
-	return ""
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return ports, nil
 }
 
 func appendTopologyToAgents(topo *ProjectTopology) error {

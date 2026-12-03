@@ -52,11 +52,21 @@ func (r *AuditResult) HasErrors() bool {
 	return false
 }
 
-var sensitivePattern = regexp.MustCompile(`(?i)([a-zA-Z0-9_]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth)[a-zA-Z0-9_]*)\s*([:=]+)\s*(['"][^'"]+['"]|[^\s,;]+)`)
+var (
+	sensitivePattern    = regexp.MustCompile(`(?i)(['"]?[a-zA-Z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth)[a-zA-Z0-9_.-]*['"]?)\s*([:=]+)\s*(['"][^'"]+['"]|[^\s,;}\]]+)`)
+	pemPrivateKeyRegex  = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[^\r\n]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemBeginLineRegex   = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemEndLineRegex     = regexp.MustCompile(`(?i)-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemBodyLineRegex    = regexp.MustCompile(`^(?:[A-Za-z0-9+/=_-]{4,}|(?:Proc-Type|DEK-Info):\s*\S+)$`)
+	bearerAuthRegex     = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	knownTokenPrefixReg = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,})\b`)
+)
 
 // maskSensitiveLine 对代码行中可能包含的数据库密码、Secret 或 API Token 执行掩码遮蔽，防二次泄露
 func maskSensitiveLine(line string) string {
-	return sensitivePattern.ReplaceAllStringFunc(line, func(match string) string {
+	masked := bearerAuthRegex.ReplaceAllString(line, `$1 ******`)
+	masked = knownTokenPrefixReg.ReplaceAllString(masked, `******`)
+	masked = sensitivePattern.ReplaceAllStringFunc(masked, func(match string) string {
 		sub := sensitivePattern.FindStringSubmatch(match)
 		if len(sub) == 4 {
 			op := sub[2]
@@ -67,6 +77,83 @@ func maskSensitiveLine(line string) string {
 		}
 		return match
 	})
+	return masked
+}
+
+func splitDiffLinePrefix(line string) (string, string) {
+	if len(line) > 0 && (line[0] == '+' || line[0] == '-' || line[0] == ' ') &&
+		!strings.HasPrefix(line, "+++") && !strings.HasPrefix(line, "---") {
+		return line[:1], line[1:]
+	}
+	return "", line
+}
+
+func isDiffStructureBoundary(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "diff --git ") ||
+		strings.HasPrefix(trimmed, "@@ ") ||
+		strings.HasPrefix(trimmed, "+++ ") ||
+		strings.HasPrefix(trimmed, "--- ")
+}
+
+func isPEMBodyContent(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || isDiffStructureBoundary(trimmed) {
+		return false
+	}
+	return pemBodyLineRegex.MatchString(trimmed)
+}
+
+// MaskSensitiveText 对任意多行文本（Diff 增删及上下文行、日志、任务看板与技术契约）执行集中脱敏。
+func MaskSensitiveText(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := pemPrivateKeyRegex.ReplaceAllString(text, "-----BEGIN PRIVATE KEY----- [REDACTED] -----END PRIVATE KEY-----")
+	lines := strings.Split(cleaned, "\n")
+	inPEM := false
+	for i, line := range lines {
+		prefix, body := splitDiffLinePrefix(line)
+		hasBegin := pemBeginLineRegex.MatchString(body)
+		hasEnd := pemEndLineRegex.MatchString(body)
+
+		if hasBegin && hasEnd {
+			lines[i] = prefix + pemPrivateKeyRegex.ReplaceAllString(body, "-----BEGIN PRIVATE KEY----- [REDACTED] -----END PRIVATE KEY-----")
+			inPEM = false
+			continue
+		}
+		if hasBegin {
+			lines[i] = prefix + pemBeginLineRegex.ReplaceAllString(body, "-----BEGIN PRIVATE KEY----- [REDACTED]")
+			inPEM = true
+			continue
+		}
+		if hasEnd {
+			lines[i] = prefix + pemEndLineRegex.ReplaceAllString(body, "-----END PRIVATE KEY----- [REDACTED]")
+			if !inPEM {
+				// 兼容仅出现 END 的截断 PEM 私钥：向上回溯连续的 PEM 体行一并脱敏
+				for j := i - 1; j >= 0; j-- {
+					prevPrefix, prevBody := splitDiffLinePrefix(lines[j])
+					if !isPEMBodyContent(prevBody) {
+						break
+					}
+					lines[j] = prevPrefix + "[REDACTED PEM PRIVATE KEY BODY]"
+				}
+			}
+			inPEM = false
+			continue
+		}
+		if inPEM {
+			if isDiffStructureBoundary(body) || !isPEMBodyContent(body) {
+				inPEM = false
+			} else {
+				lines[i] = prefix + "[REDACTED PEM PRIVATE KEY BODY]"
+				continue
+			}
+		}
+
+		lines[i] = prefix + maskSensitiveLine(body)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // PrintReport 打印彩色审计报告
@@ -222,21 +309,31 @@ func resolveGuardPolicies(root string) (int64, string, string) {
 	if cfg.Guard.LargeFileMB > 0 {
 		maxFileSizeBytes = int64(cfg.Guard.LargeFileMB) * 1024 * 1024
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.Guard.Todo)) {
-	case "error":
-		todoLevel = "ERROR"
-	case "off", "ignore":
-		todoLevel = ""
-	default:
-		todoLevel = "WARN"
+	if cfg.Guard.Todo != "" {
+		normTodo, todoErr := config.NormalizeGuardPolicy("todo", cfg.Guard.Todo)
+		if todoErr == nil {
+			switch normTodo {
+			case "error":
+				todoLevel = "ERROR"
+			case "off":
+				todoLevel = ""
+			case "warning":
+				todoLevel = "WARN"
+			}
+		}
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.Guard.AbsolutePath)) {
-	case "warning", "warn":
-		absPathLevel = "WARN"
-	case "off", "ignore":
-		absPathLevel = ""
-	default:
-		absPathLevel = "ERROR"
+	if cfg.Guard.AbsolutePath != "" {
+		normAbs, absErr := config.NormalizeGuardPolicy("absolute_path", cfg.Guard.AbsolutePath)
+		if absErr == nil {
+			switch normAbs {
+			case "warning":
+				absPathLevel = "WARN"
+			case "off":
+				absPathLevel = ""
+			case "error":
+				absPathLevel = "ERROR"
+			}
+		}
 	}
 	return maxFileSizeBytes, todoLevel, absPathLevel
 }
@@ -291,6 +388,15 @@ func isSafeEnvTemplate(baseName string) bool {
 	}
 }
 
+// matchForbiddenPrivatePath 判断相对路径或文件名是否命中敏感私有配置或受管备份资产
+func matchForbiddenPrivatePath(slashRel, baseName string) (string, bool) {
+	norm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(slashRel)))
+	if norm == ".agate/config.local.toml" {
+		return "本机私有配置文件，严禁提交至版本库", true
+	}
+	return matchForbiddenPrivateFile(baseName)
+}
+
 // matchForbiddenPrivateFile 判断文件名是否命中敏感私有配置或受管备份资产
 func matchForbiddenPrivateFile(baseName string) (string, bool) {
 	if msg, ok := stagedForbiddenBaseNames[baseName]; ok {
@@ -323,7 +429,7 @@ func auditForbiddenFiles(root string, res *AuditResult, gitCtx *gitContext) {
 		slashRel := filepath.ToSlash(rel)
 		baseName := d.Name()
 
-		msg, matched := matchForbiddenPrivateFile(baseName)
+		msg, matched := matchForbiddenPrivatePath(slashRel, baseName)
 		if !matched {
 			return nil
 		}
@@ -899,18 +1005,53 @@ var (
 	}
 )
 
+// StagedEntry 描述 Git 暂存区中的一条待审核变更记录
+type StagedEntry struct {
+	Status  string // A, C, M, R, D, T
+	Path    string
+	OldPath string
+}
+
 // RunStagedAudit 针对 Git 暂存区 (Index) 待提交文件执行定向安全与代码洁癖审查
 func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
+	entries := make([]StagedEntry, 0, len(stagedFiles))
+	for _, f := range stagedFiles {
+		entries = append(entries, StagedEntry{
+			Status: "M",
+			Path:   f,
+		})
+	}
+	return RunStagedChangesAudit(root, entries)
+}
+
+// RunStagedChangesAudit 针对 Git 暂存区全部变更（含删除与类型变更）执行严格的 Index 快照审查
+func RunStagedChangesAudit(root string, entries []StagedEntry) *AuditResult {
+	return RunStagedChangesAuditWithSnapshot(root, root, "", entries)
+}
+
+// RunStagedChangesAuditWithSnapshot 面向同一不可变索引快照树对象（treeRef）与快照配置目录（configRoot）执行暂存区审查
+func RunStagedChangesAuditWithSnapshot(repoRoot, configRoot, treeRef string, entries []StagedEntry) *AuditResult {
 	res := &AuditResult{}
-	if len(stagedFiles) == 0 {
+	if len(entries) == 0 {
 		return res
 	}
-	maxFileSizeBytes, todoLevel, absPathLevel := resolveGuardPolicies(root)
+	if strings.TrimSpace(configRoot) == "" {
+		configRoot = repoRoot
+	}
+	maxFileSizeBytes, todoLevel, absPathLevel := resolveGuardPolicies(configRoot)
 
-	for _, stagedFile := range stagedFiles {
-		slashPath := filepath.ToSlash(stagedFile)
+	for _, entry := range entries {
+		slashPath := filepath.ToSlash(entry.Path)
+		if slashPath == "" {
+			continue
+		}
 		baseName := filepath.Base(slashPath)
 		ext := strings.ToLower(filepath.Ext(slashPath))
+
+		// 删除条目不读取 blob，交由后续架构地图完整性检查统一核对
+		if entry.Status == "D" {
+			continue
+		}
 
 		// 0. 检查 vendor/ 目录污染与依赖冗余
 		if strings.HasPrefix(slashPath, "vendor/") {
@@ -950,8 +1091,8 @@ func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
 			continue
 		}
 
-		// 1. 检查私有文件泄露（含 .env.* 与 *.agate.bak）
-		if msg, ok := matchForbiddenPrivateFile(baseName); ok {
+		// 1. 检查私有文件泄露（含 .agate/config.local.toml、.env.* 与 *.agate.bak）
+		if msg, ok := matchForbiddenPrivatePath(slashPath, baseName); ok {
 			res.Violations = append(res.Violations, Violation{
 				Level:      "ERROR",
 				Category:   "私有文件泄露",
@@ -986,9 +1127,21 @@ func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
 			continue
 		}
 
-		// 4. 图片文件大小检查 (精细化区分文档资产与源码目录，AG-010)
+		isSymlink := isStagedSymlinkRef(repoRoot, treeRef, slashPath)
+
+		// 4. 图片文件大小检查 (严格读 Index/Tree 快照对象，禁止回退工作树)
 		if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" {
-			size := getStagedFileSize(root, slashPath)
+			size, sizeErr := getStagedFileSizeRef(repoRoot, treeRef, slashPath)
+			if sizeErr != nil {
+				res.Violations = append(res.Violations, Violation{
+					Level:      "ERROR",
+					Category:   "暂存区索引读取失败",
+					File:       slashPath,
+					Message:    fmt.Sprintf("无法从 Git 暂存区索引读取文件大小: %v", sizeErr),
+					Suggestion: "请检查 Git 索引完整性，必要时重新执行 git add",
+				})
+				continue
+			}
 			if isDocOrAssetPath(slashPath) {
 				if size > maxFileSizeBytes {
 					res.Violations = append(res.Violations, Violation{
@@ -1021,7 +1174,18 @@ func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
 			continue
 		}
 
-		if size := getStagedFileSize(root, slashPath); size > maxFileSizeBytes {
+		size, sizeErr := getStagedFileSizeRef(repoRoot, treeRef, slashPath)
+		if sizeErr != nil {
+			res.Violations = append(res.Violations, Violation{
+				Level:      "ERROR",
+				Category:   "暂存区索引读取失败",
+				File:       slashPath,
+				Message:    fmt.Sprintf("无法从 Git 暂存区索引读取文件大小: %v", sizeErr),
+				Suggestion: "请检查 Git 索引完整性，必要时重新执行 git add",
+			})
+			continue
+		}
+		if size > maxFileSizeBytes {
 			res.Violations = append(res.Violations, Violation{
 				Level:      "ERROR",
 				Category:   "大文件拦截",
@@ -1029,6 +1193,11 @@ func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
 				Message:    fmt.Sprintf("检测到待提交的超大文件 (%d KB > %d KB)，严禁直接入库", size/1024, maxFileSizeBytes/1024),
 				Suggestion: fmt.Sprintf("执行 `git rm --cached %s` 并将其添加至 .gitignore", slashPath),
 			})
+			continue
+		}
+
+		// 符号链接类型条目不将其目标文本视为源码内容扫描
+		if isSymlink {
 			continue
 		}
 
@@ -1048,58 +1217,110 @@ func RunStagedAudit(root string, stagedFiles []string) *AuditResult {
 			continue
 		}
 
-		// 读取暂存区文件的真实内容 (优先通过 git show :path 读取 Index 内容)
-		lines, err := readStagedFileLines(root, slashPath)
-		if err == nil {
-			auditStagedLines(slashPath, lines, res, todoLevel, absPathLevel)
+		// 严格从 Git Index/Tree 快照读取 blob 内容，失败或超长行扫描错误立即上报，绝不回退工作树
+		lines, err := readStagedFileLinesRef(repoRoot, treeRef, slashPath)
+		if err != nil {
+			res.Violations = append(res.Violations, Violation{
+				Level:      "ERROR",
+				Category:   "暂存区索引读取失败",
+				File:       slashPath,
+				Message:    fmt.Sprintf("读取暂存区对象内容失败: %v", err),
+				Suggestion: "请检查文件内容大小与单行长度限制，或重新暂存后重试",
+			})
+			continue
 		}
+		auditStagedLines(slashPath, lines, res, todoLevel, absPathLevel)
 	}
 
-	// 6. 检查 3-Hop 双地图完备性
-	auditArchitectureMaps(root, res)
+	// 6. 面向同一索引快照校验 3-Hop 双地图完备性
+	auditStagedArchitectureMapsRef(repoRoot, treeRef, res)
 
 	return res
 }
 
-func getStagedFileSize(root, slashPath string) int64 {
-	cmd := exec.Command("git", "cat-file", "-s", ":"+slashPath)
-	cmd.Dir = root
-	if out, err := cmd.Output(); err == nil {
-		var size int64
-		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &size); scanErr == nil {
-			return size
-		}
+func stagedObjectSpec(treeRef, slashPath string) string {
+	if strings.TrimSpace(treeRef) != "" {
+		return treeRef + ":" + slashPath
 	}
-	if fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(slashPath))); err == nil {
-		return fi.Size()
-	}
-	return 0
+	return ":" + slashPath
 }
 
-func readStagedFileLines(root, slashPath string) ([]string, error) {
-	cmd := exec.Command("git", "show", ":"+slashPath)
+func isStagedSymlinkRef(root, treeRef, slashPath string) bool {
+	var cmd *exec.Cmd
+	if strings.TrimSpace(treeRef) != "" {
+		cmd = exec.Command("git", "ls-tree", "-z", treeRef, "--", slashPath)
+	} else {
+		cmd = exec.Command("git", "ls-files", "-s", "-z", "--", slashPath)
+	}
 	cmd.Dir = root
 	out, err := cmd.Output()
-	if err == nil {
-		var lines []string
-		scanner := newSafeScanner(strings.NewReader(string(out)))
-		for scanner.Scan() {
-			lines = append(lines, scanner.Text())
-		}
-		return lines, nil
+	if err != nil || len(out) == 0 {
+		return false
 	}
+	return strings.HasPrefix(string(out), "120000 ")
+}
 
-	// 回退从磁盘读取
-	f, err := os.Open(filepath.Join(root, filepath.FromSlash(slashPath)))
+func hasStagedNonEmptyBlobRef(root, treeRef, slashPath string) bool {
+	size, err := getStagedFileSizeRef(root, treeRef, slashPath)
+	return err == nil && size > 0
+}
+
+func auditStagedArchitectureMapsRef(root, treeRef string, res *AuditResult) {
+	hasAgents := hasStagedNonEmptyBlobRef(root, treeRef, "MAP.md") || hasStagedNonEmptyBlobRef(root, treeRef, "AGENTS.md")
+	hasContext := hasStagedNonEmptyBlobRef(root, treeRef, "contexts/context.md")
+
+	if !hasAgents && !hasContext {
+		return
+	}
+	if hasAgents && !hasContext {
+		res.Violations = append(res.Violations, Violation{
+			Level:      "ERROR",
+			Category:   "架构地图缺失",
+			File:       filepath.Join("contexts", "context.md"),
+			Message:    "暂存区索引中存在 MAP.md 但缺失 contexts/context.md 技术契约地图，3-Hop 寻路链条断裂",
+			Suggestion: "执行 `git add contexts/context.md` 或运行 `agate init` 补齐",
+		})
+	} else if !hasAgents && hasContext {
+		res.Violations = append(res.Violations, Violation{
+			Level:      "ERROR",
+			Category:   "架构地图缺失",
+			File:       "MAP.md",
+			Message:    "暂存区索引中存在 contexts/context.md 但缺失 MAP.md 模块地图，3-Hop 寻路链条断裂",
+			Suggestion: "执行 `git add MAP.md` 或运行 `agate init` 补齐",
+		})
+	}
+}
+
+func getStagedFileSizeRef(root, treeRef, slashPath string) (int64, error) {
+	spec := stagedObjectSpec(treeRef, slashPath)
+	cmd := exec.Command("git", "cat-file", "-s", spec)
+	cmd.Dir = root
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("git cat-file -s %s 失败: %w", spec, err)
 	}
-	defer f.Close()
+	var size int64
+	if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &size); scanErr != nil {
+		return 0, fmt.Errorf("解析索引对象大小失败: %w", scanErr)
+	}
+	return size, nil
+}
 
+func readStagedFileLinesRef(root, treeRef, slashPath string) ([]string, error) {
+	spec := stagedObjectSpec(treeRef, slashPath)
+	cmd := exec.Command("git", "show", spec)
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git show %s 失败: %w", spec, err)
+	}
 	var lines []string
-	scanner := newSafeScanner(f)
+	scanner := newSafeScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
+	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return nil, fmt.Errorf("扫描暂存区文件内容失败: %w", scanErr)
 	}
 	return lines, nil
 }

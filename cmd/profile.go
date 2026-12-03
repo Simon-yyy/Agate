@@ -162,11 +162,13 @@ func newProfileAddCommand() *cobra.Command {
 				targetFile = filepath.Join(root, filepath.FromSlash(config.FileName))
 			}
 
+			if useLocal && git.IsGitRepo() {
+				if _, err := git.ApplyPrivateExclusions([]string{config.LocalFileName}, root); err != nil {
+					return fmt.Errorf("无法将本机私有配置 %s 加入 .git/info/exclude 隔离，已中止写入: %w", config.LocalFileName, err)
+				}
+			}
 			if err := config.UpsertProfile(targetFile, name, cleanProfile); err != nil {
 				return err
-			}
-			if useLocal && git.IsGitRepo() {
-				_, _ = git.ApplyPrivateExclusions([]string{config.LocalFileName}, root)
 			}
 			cmd.Printf("[+] 已注册工具档案 %s -> %s (入口: %s, 格式: %s)\n", name, targetFile, cleanProfile.Path, cleanProfile.Format)
 			return nil

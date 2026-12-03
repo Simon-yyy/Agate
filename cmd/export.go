@@ -39,6 +39,10 @@ var exportCmd = &cobra.Command{
 		cmd.Printf("  [i] 审查状态: [%s] | 分支: %s | 违规项: %d 处\n",
 			data.Status, data.GitBranch, len(data.AuditResult.Violations))
 
+		if flagExportStaged && (data.AuditError != "" || data.DiffError != "") {
+			return fmt.Errorf("暂存区审查报告采集失败: audit=%q diff=%q", data.AuditError, data.DiffError)
+		}
+
 		if flagExportOpen {
 			cmd.Printf("  \033[96m[>] 正在启动系统浏览器查看报告...\033[0m\n")
 			if err := reporter.OpenBrowser(outPath); err != nil {

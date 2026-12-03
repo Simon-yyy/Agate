@@ -152,20 +152,38 @@ func InspectContextFull(getenv func(string) string, termProgram string, gitIPC s
 		}
 	}
 
-	// 3. 采集 Editor 候选（宿主终端与 IPC 弱指纹）
+	// 3. 采集 Editor 候选（宿主终端与 IPC 弱指纹，规范化精确匹配优先于子串包含，避免 antigravity-cli 误命中 antigravity）
+	type termMatch struct {
+		agent string
+		ev    Evidence
+		exact bool
+	}
+	var termMatches []termMatch
+	hasExactTermMatch := false
+
 	for _, item := range specs {
 		for _, marker := range item.termPrograms {
-			if strings.Contains(termProgram, marker) {
-				ev := Evidence{
-					Source:      EvidenceSourceTermProgram,
-					Key:         "TERM_PROGRAM",
-					TargetRole:  "editor",
-					TargetAgent: string(item.kind),
-					Matched:     true,
-					Description: fmt.Sprintf("TERM_PROGRAM 包含标识 %s", marker),
+			markerLower := strings.ToLower(strings.TrimSpace(marker))
+			if markerLower == "" {
+				continue
+			}
+			if termProgram == markerLower || strings.Contains(termProgram, markerLower) {
+				isExact := termProgram == markerLower
+				if isExact {
+					hasExactTermMatch = true
 				}
-				ctx.Evidences = append(ctx.Evidences, ev)
-				editorCandidateMap[string(item.kind)] = append(editorCandidateMap[string(item.kind)], ev)
+				termMatches = append(termMatches, termMatch{
+					agent: string(item.kind),
+					exact: isExact,
+					ev: Evidence{
+						Source:      EvidenceSourceTermProgram,
+						Key:         "TERM_PROGRAM",
+						TargetRole:  "editor",
+						TargetAgent: string(item.kind),
+						Matched:     true,
+						Description: fmt.Sprintf("TERM_PROGRAM 包含标识 %s", markerLower),
+					},
+				})
 			}
 		}
 		for _, marker := range item.gitIPC {
@@ -187,19 +205,33 @@ func InspectContextFull(getenv func(string) string, termProgram string, gitIPC s
 	for _, name := range customNames {
 		for _, marker := range custom[name].TermPrograms {
 			markerLower := strings.ToLower(strings.TrimSpace(marker))
-			if markerLower != "" && strings.Contains(termProgram, markerLower) {
-				ev := Evidence{
-					Source:      EvidenceSourceTermProgram,
-					Key:         "TERM_PROGRAM",
-					TargetRole:  "editor",
-					TargetAgent: name,
-					Matched:     true,
-					Description: fmt.Sprintf("自定义档案 TERM_PROGRAM 包含标识 %s", markerLower),
+			if markerLower != "" && (termProgram == markerLower || strings.Contains(termProgram, markerLower)) {
+				isExact := termProgram == markerLower
+				if isExact {
+					hasExactTermMatch = true
 				}
-				ctx.Evidences = append(ctx.Evidences, ev)
-				editorCandidateMap[name] = append(editorCandidateMap[name], ev)
+				termMatches = append(termMatches, termMatch{
+					agent: name,
+					exact: isExact,
+					ev: Evidence{
+						Source:      EvidenceSourceTermProgram,
+						Key:         "TERM_PROGRAM",
+						TargetRole:  "editor",
+						TargetAgent: name,
+						Matched:     true,
+						Description: fmt.Sprintf("自定义档案 TERM_PROGRAM 包含标识 %s", markerLower),
+					},
+				})
 			}
 		}
+	}
+
+	for _, tm := range termMatches {
+		if hasExactTermMatch && !tm.exact {
+			continue
+		}
+		ctx.Evidences = append(ctx.Evidences, tm.ev)
+		editorCandidateMap[tm.agent] = append(editorCandidateMap[tm.agent], tm.ev)
 	}
 
 	// 4. 采集远程白名单路径特征（PATH, VSCODE_* 等）

@@ -1,6 +1,9 @@
 package git
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,28 +13,38 @@ import (
 	"agate/pkg/harness"
 )
 
-const preCommitScript = `#!/usr/bin/env bash
+const preCommitScriptTemplate = `#!/usr/bin/env bash
 # --- agate hook: pre-commit ---
 # agate 自动生成的 pre-commit 验证门禁 (针对 Git 暂存区 Index 精准审计)
 set -e
 
+# 先执行既有第三方 pre-commit 钩子，确保其格式化或重新暂存的结果随后统一受 Agate 暂存快照校验
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$HOOK_DIR/pre-commit.agate.bak" ] && [ -x "$HOOK_DIR/pre-commit.agate.bak" ]; then
+    "$HOOK_DIR/pre-commit.agate.bak" "$@" || exit $?
+fi
+if [ -n "__ORIG_HOOKS_DIR__" ] && [ -f "__ORIG_HOOKS_DIR__/pre-commit" ] && [ -x "__ORIG_HOOKS_DIR__/pre-commit" ]; then
+    "__ORIG_HOOKS_DIR__/pre-commit" "$@" || exit $?
+fi
+
+AGATE_BIN=""
 if command -v agate >/dev/null 2>&1; then
-    agate verify --staged || exit 1
-elif [ -f "./verify.cmd" ]; then
-    cmd.exe //c "verify.cmd" || exit 1
-elif [ -f "./verify.sh" ]; then
-    bash "./verify.sh" || exit 1
+    AGATE_BIN="agate"
+elif [ -n "__AGATE_BIN__" ] && [ -x "__AGATE_BIN__" ]; then
+    AGATE_BIN="__AGATE_BIN__"
 else
-    echo -e "\n\033[91m[FAIL] pre-commit 门禁拦截: 未找到 agate 或工程自检脚本 (verify.sh/cmd)！\033[0m"
-    echo -e ">> 请确保系统 PATH 包含 agate，或在项目根目录下提供自检脚本。"
-    echo -e ">> 如需临时应急跳过，可使用 git commit --no-verify\n"
+    echo -e "\n\033[91m[FAIL] pre-commit 门禁拦截: 未找到可执行的 agate 程序！\033[0m" >&2
+    echo -e ">> 为防止丢失 Phase 0 静态安全审计，禁止降级跳过 agate。" >&2
+    echo -e ">> 请确保系统 PATH 包含 agate，或使用 git commit --no-verify 应急跳过。\n" >&2
     exit 1
 fi
+
+"$AGATE_BIN" verify --staged || exit 1
 
 exit 0
 `
 
-const prePushScript = `#!/usr/bin/env bash
+const prePushScriptTemplate = `#!/usr/bin/env bash
 # --- agate hook: pre-push ---
 # agate 自动生成的 pre-push 验证门禁与防越权硬卡口
 set -e
@@ -71,29 +84,132 @@ if [ "$is_authorized" -eq 0 ]; then
     fi
 fi
 
-# 2. 终极自检与仓库纯净度检查
+# 2. 捕获 Git pre-push stdin 待推送引用列表，用于绑定目标提交快照及透传第三方 Hook
+push_refs=""
+if [ ! -t 0 ]; then
+    push_refs=$(cat)
+fi
+
+ZERO_OID="0000000000000000000000000000000000000000"
+ref_lines=0
+delete_only=1
+commit_list=""
+
+append_commit() {
+    cand="$1"
+    [ -z "$cand" ] && return
+    case " $commit_list " in
+        *" $cand "*) ;;
+        *) commit_list="$commit_list $cand" ;;
+    esac
+}
+
+while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do
+    [ -z "$local_ref" ] && [ -z "$local_oid" ] && continue
+    ref_lines=$((ref_lines + 1))
+    if [ -n "$local_oid" ] && [ "$local_oid" != "$ZERO_OID" ]; then
+        delete_only=0
+        target_commit=$(git rev-parse --verify --quiet "${local_oid}^{commit}" 2>/dev/null || true)
+        if [ -z "$target_commit" ]; then
+            echo -e "\n\033[91m[FAIL] pre-push 阻断: 无法解析目标提交快照 ${local_oid}，禁止推流！\033[0m" >&2
+            exit 1
+        fi
+        if [ -n "$remote_oid" ] && [ "$remote_oid" != "$ZERO_OID" ] && git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
+            range_commits=$(git rev-list "${remote_oid}..${target_commit}" 2>/dev/null || true)
+        else
+            range_commits=$(git rev-list "${target_commit}" --not --remotes 2>/dev/null || true)
+        fi
+        for oid in $range_commits; do
+            append_commit "$oid"
+        done
+        append_commit "$target_commit"
+    fi
+done <<EOF
+$push_refs
+EOF
+
+# 3. 查找可用 agate，并按待推送提交（含新增历史中间提交）绑定静态审计与动态自检
+AGATE_BIN=""
 if command -v agate >/dev/null 2>&1; then
-    agate verify || { echo -e "\033[91m[FAIL] pre-push 阻断: 工程自检或代码洁癖未通过，禁止推流至远端!\033[0m"; exit 1; }
-elif [ -f "./verify.cmd" ]; then
-    cmd.exe //c "verify.cmd" || exit 1
-elif [ -f "./verify.sh" ]; then
-    bash "./verify.sh" || exit 1
-else
-    echo -e "\n\033[91m[FAIL] pre-push 阻断: 未找到 agate 或工程自检脚本 (verify.sh/cmd)，禁止推流至远端！\033[0m"
-    echo -e ">> 请确保系统 PATH 包含 agate，或在项目根目录下提供自检脚本。"
-    exit 1
+    AGATE_BIN="agate"
+elif [ -n "__AGATE_BIN__" ] && [ -x "__AGATE_BIN__" ]; then
+    AGATE_BIN="__AGATE_BIN__"
+fi
+
+if [ "$ref_lines" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+        echo "  [i] pre-push: 无待更新的远端引用，跳过提交校验"
+    else
+        echo -e "\n\033[91m[FAIL] pre-push 阻断: 未接收到待推送引用列表，无法获取目标快照！\033[0m" >&2
+        exit 1
+    fi
+elif [ "$delete_only" -eq 0 ]; then
+    if [ -z "$AGATE_BIN" ]; then
+        echo -e "\n\033[91m[FAIL] pre-push 阻断: 未找到可执行的 agate 程序，禁止降级跳过静态审计！\033[0m" >&2
+        exit 1
+    fi
+    if [ -z "$commit_list" ]; then
+        echo -e "\n\033[91m[FAIL] pre-push 阻断: 未能解析待推送提交列表，禁止推流！\033[0m" >&2
+        exit 1
+    fi
+    for oid in $commit_list; do
+        "$AGATE_BIN" verify --commit "$oid" || {
+            echo -e "\033[91m[FAIL] pre-push 阻断: 待推送提交 $oid 未通过工程自检或代码洁癖门禁，禁止推流至远端!\033[0m" >&2
+            exit 1
+        }
+    done
+fi
+
+# 4. 链式保留既有第三方 pre-push 钩子
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$HOOK_DIR/pre-push.agate.bak" ] && [ -x "$HOOK_DIR/pre-push.agate.bak" ]; then
+    printf '%s\n' "$push_refs" | "$HOOK_DIR/pre-push.agate.bak" "$@" || exit $?
+fi
+if [ -n "__ORIG_HOOKS_DIR__" ] && [ -f "__ORIG_HOOKS_DIR__/pre-push" ] && [ -x "__ORIG_HOOKS_DIR__/pre-push" ]; then
+    printf '%s\n' "$push_refs" | "__ORIG_HOOKS_DIR__/pre-push" "$@" || exit $?
 fi
 
 exit 0
 `
 
+// 保留用于静态断言的默认脚本文本
+var (
+	preCommitScript = renderHookScript(preCommitScriptTemplate, "", "")
+	prePushScript   = renderHookScript(prePushScriptTemplate, "", "")
+)
+
 // agateHookMarker SPEC 3.2.2 规定的 Hook 专用标识行前缀，用于精准识别 agate 托管钩子
 const agateHookMarker = "# --- agate hook: "
+const agateHookProxyMarker = "# --- agate hook-proxy: "
+const hooksMetaFileName = ".agate_hooks_meta.json"
+const legacyOrigHooksFileName = ".agate_orig_hooks_path"
+
+type hooksInstallMeta struct {
+	HadLocalConfig  bool     `json:"had_local_config"`
+	LocalHooksPath  string   `json:"local_hooks_path,omitempty"`
+	OrigEffective   string   `json:"orig_effective_dir,omitempty"`
+	ManagedHooksDir string   `json:"managed_hooks_dir,omitempty"`
+	ProxiedHooks    []string `json:"proxied_hooks,omitempty"`
+}
+
+func shellSingleQuoteEscape(s string) string {
+	// 当前模板片段置于双引号中，先转义双引号安全字符避免注入
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
+	return replacer.Replace(filepath.ToSlash(s))
+}
+
+func renderHookScript(tpl, agateBin, origHooksDir string) string {
+	out := strings.ReplaceAll(tpl, "__AGATE_BIN__", shellSingleQuoteEscape(agateBin))
+	out = strings.ReplaceAll(out, "__ORIG_HOOKS_DIR__", shellSingleQuoteEscape(origHooksDir))
+	return out
+}
 
 // isAgateManagedHook 判断钩子脚本内容是否由 agate 管理。
-// 新版按 SPEC 标识行识别；同时兼容历史版本脚本注释 ("agate 自动生成")。
+// 新版按 SPEC 标识行识别；同时兼容历史版本脚本注释 ("agate 自动生成") 与代理脚本。
 func isAgateManagedHook(content string) bool {
-	return strings.Contains(content, agateHookMarker) || strings.Contains(content, "agate 自动生成")
+	return strings.Contains(content, agateHookMarker) ||
+		strings.Contains(content, agateHookProxyMarker) ||
+		strings.Contains(content, "agate 自动生成")
 }
 
 // backupExistingHook 在覆盖写入前，将已存在的非 agate 托管钩子自动备份为 *.agate.bak
@@ -124,11 +240,111 @@ func restoreHookBackups(hookDir string) {
 		// 还原备份 (覆盖 agate 钩子或空位)
 		if err := os.Rename(bak, p); err != nil {
 			_ = harness.CopyFile(bak, p) // 跨卷兜底
+			_ = os.Remove(bak)
 		}
 	}
 }
 
-// InstallHooks 安装基于 core.hooksPath 的本地 pre-commit 与 pre-push 双重物理硬门禁
+func resolveGitConfigValue(workDir string, localOnly bool, key string) (val string, present bool, err error) {
+	args := []string{"config"}
+	if localOnly {
+		args = append(args, "--local")
+	}
+	args = append(args, "--get", key)
+	cmd := exec.Command("git", args...)
+	cmd.Dir = workDir
+	out, runErr := cmd.Output()
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("读取 git config %s 失败: %w", key, runErr)
+	}
+	return strings.TrimSpace(string(out)), true, nil
+}
+
+func resolveEffectiveHookDir(workDir, gitCommonDir, rawHooksPath string) string {
+	if rawHooksPath == "" {
+		return filepath.Join(gitCommonDir, "hooks")
+	}
+	if filepath.IsAbs(rawHooksPath) {
+		return filepath.Clean(rawHooksPath)
+	}
+	if repoRoot, err := GetRepoRoot(workDir); err == nil && repoRoot != "" {
+		return filepath.Clean(filepath.Join(repoRoot, rawHooksPath))
+	}
+	return filepath.Clean(filepath.Join(workDir, rawHooksPath))
+}
+
+func samePhysicalPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	realA, rErrA := filepath.EvalSymlinks(absA)
+	if rErrA == nil {
+		absA = realA
+	}
+	realB, rErrB := filepath.EvalSymlinks(absB)
+	if rErrB == nil {
+		absB = realB
+	}
+	return strings.EqualFold(filepath.Clean(absA), filepath.Clean(absB))
+}
+
+func currentAgateExecutable() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(exe))
+	if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+		return ""
+	}
+	return filepath.ToSlash(exe)
+}
+
+func proxyOtherHooksFromDir(origDir, hookDir string) ([]string, error) {
+	if origDir == "" || samePhysicalPath(origDir, hookDir) {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(origDir)
+	if err != nil {
+		// 若原 Hook 目录不存在或因沙箱/权限隔离不可读，跳过代理其它 Hook，不阻断本仓门禁安装
+		return nil, nil
+	}
+	var proxied []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "pre-commit" || name == "pre-push" || strings.HasSuffix(name, ".sample") || strings.HasSuffix(name, ".agate.bak") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		srcPath := filepath.Join(origDir, name)
+		dstPath := filepath.Join(hookDir, name)
+		if existing, readErr := os.ReadFile(dstPath); readErr == nil && !isAgateManagedHook(string(existing)) {
+			// 目标位置已有用户独立脚本，不覆盖
+			continue
+		}
+		proxyScript := fmt.Sprintf("#!/usr/bin/env bash\n%s%s ---\nexec \"%s\" \"$@\"\n",
+			agateHookProxyMarker, name, shellSingleQuoteEscape(srcPath))
+		if err := harness.WriteFileAtomic(dstPath, []byte(proxyScript), 0755); err != nil {
+			return proxied, fmt.Errorf("写入第三方 Hook 代理脚本失败 [%s]: %w", dstPath, err)
+		}
+		proxied = append(proxied, name)
+	}
+	return proxied, nil
+}
+
+// InstallHooks 安装基于 core.hooksPath 的本地 pre-commit 与 pre-push 双重物理硬门禁，
+// 同时保留安装前原有 Hook 目录下其它事件脚本与原 pre-commit / pre-push 的链式执行。
 func InstallHooks() error {
 	gitCommonDir, err := GetGitCommonDir()
 	if err != nil {
@@ -136,42 +352,151 @@ func InstallHooks() error {
 	}
 
 	hookDir := filepath.Join(gitCommonDir, "custom-hooks")
+	if repoRoot, rErr := GetRepoRoot("."); rErr == nil && repoRoot != "" {
+		absCommon, cErr := filepath.Abs(gitCommonDir)
+		absRoot, rootErr := filepath.Abs(repoRoot)
+		if cErr == nil && rootErr == nil {
+			if rel, relErr := filepath.Rel(absRoot, filepath.Join(absCommon, "custom-hooks")); relErr == nil && !strings.HasPrefix(rel, "..") {
+				hookDir = filepath.Join(absRoot, rel)
+			} else {
+				hookDir = filepath.Join(absCommon, "custom-hooks")
+			}
+		}
+	}
 	if err := os.MkdirAll(hookDir, 0755); err != nil {
 		return fmt.Errorf("创建 Hook 目录失败: %w", err)
 	}
 
-	// 1. 记录可能已存在的旧 core.hooksPath 配置，避免卸载时丢失原先环境配置
-	origHooksPathFile := filepath.Join(hookDir, ".agate_orig_hooks_path")
-	if _, err := os.Stat(origHooksPathFile); os.IsNotExist(err) {
-		getCmd := exec.Command("git", "config", "--local", "core.hooksPath")
-		if out, err := getCmd.Output(); err == nil {
-			oldPath := strings.TrimSpace(string(out))
-			if oldPath != "" && oldPath != hookDir {
-				_ = harness.WriteFileAtomic(origHooksPathFile, []byte(oldPath), 0644)
+	// 1. 解析并记录安装前的有效 core.hooksPath 与实际 Hook 目录（兼容旧版 .agate_orig_hooks_path 继承）
+	metaPath := filepath.Join(hookDir, hooksMetaFileName)
+	origHooksPathFile := filepath.Join(hookDir, legacyOrigHooksFileName)
+	var meta hooksInstallMeta
+	if data, readErr := os.ReadFile(metaPath); readErr == nil {
+		_ = json.Unmarshal(data, &meta)
+	}
+	if meta.ManagedHooksDir == "" {
+		absHookDir, _ := filepath.Abs(hookDir)
+		legacyOrig := ""
+		if legacyData, legacyErr := os.ReadFile(origHooksPathFile); legacyErr == nil {
+			cand := strings.TrimSpace(string(legacyData))
+			if cand != "" && !samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, cand), hookDir) {
+				legacyOrig = cand
+			}
+		}
+
+		localVal, hasLocal, cfgErr := resolveGitConfigValue(".", true, "core.hooksPath")
+		if cfgErr != nil {
+			return cfgErr
+		}
+		effectiveVal, _, effErr := resolveGitConfigValue(".", false, "core.hooksPath")
+		if effErr != nil {
+			return effErr
+		}
+
+		if legacyOrig != "" && (!hasLocal || samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, localVal), hookDir)) {
+			origDir := resolveEffectiveHookDir(".", gitCommonDir, legacyOrig)
+			if samePhysicalPath(origDir, hookDir) {
+				origDir = ""
+			}
+			meta = hooksInstallMeta{
+				HadLocalConfig:  true,
+				LocalHooksPath:  legacyOrig,
+				OrigEffective:   origDir,
+				ManagedHooksDir: absHookDir,
+			}
+		} else {
+			origDir := resolveEffectiveHookDir(".", gitCommonDir, effectiveVal)
+			if samePhysicalPath(origDir, hookDir) {
+				origDir = ""
+			}
+			meta = hooksInstallMeta{
+				HadLocalConfig:  hasLocal && !samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, localVal), hookDir),
+				LocalHooksPath:  localVal,
+				OrigEffective:   origDir,
+				ManagedHooksDir: absHookDir,
+			}
+			if samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, localVal), hookDir) {
+				meta.HadLocalConfig = false
+				meta.LocalHooksPath = ""
 			}
 		}
 	}
 
-	// 2. 写入 pre-commit (若已存在非 agate 管理的钩子，先按 SPEC 3.2.1 自动备份而非静默覆盖)
+	// 兼容原有测试及旧路径备份文件
+	if meta.HadLocalConfig && meta.LocalHooksPath != "" {
+		if _, statErr := os.Stat(origHooksPathFile); os.IsNotExist(statErr) {
+			if err := harness.WriteFileAtomic(origHooksPathFile, []byte(meta.LocalHooksPath), 0644); err != nil {
+				return fmt.Errorf("保存原 core.hooksPath 失败: %w", err)
+			}
+		}
+	}
+
+	// 2. 为原有 Hook 目录下的其它事件脚本生成透传代理，防止被切走后失效
+	proxied, err := proxyOtherHooksFromDir(meta.OrigEffective, hookDir)
+	if err != nil {
+		return err
+	}
+	if len(proxied) > 0 {
+		existingSet := make(map[string]bool)
+		for _, p := range meta.ProxiedHooks {
+			existingSet[p] = true
+		}
+		for _, p := range proxied {
+			if !existingSet[p] {
+				meta.ProxiedHooks = append(meta.ProxiedHooks, p)
+				existingSet[p] = true
+			}
+		}
+	}
+
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化 Hook 元数据失败: %w", err)
+	}
+	if err := harness.WriteFileAtomic(metaPath, metaBytes, 0644); err != nil {
+		return fmt.Errorf("写入 Hook 元数据失败: %w", err)
+	}
+
+	agateBin := currentAgateExecutable()
+	origHooksAbs := ""
+	if meta.OrigEffective != "" {
+		if absOrig, absErr := filepath.Abs(meta.OrigEffective); absErr == nil {
+			origHooksAbs = absOrig
+		} else {
+			origHooksAbs = meta.OrigEffective
+		}
+	}
+
+	// 3. 写入 pre-commit (若已存在非 agate 管理的钩子，先备份并在脚本中链式保留执行)
 	preCommitPath := filepath.Join(hookDir, "pre-commit")
 	if err := backupExistingHook(preCommitPath); err != nil {
 		return err
 	}
-	if err := harness.WriteFileAtomic(preCommitPath, []byte(preCommitScript), 0755); err != nil {
+	preCommitContent := renderHookScript(preCommitScriptTemplate, agateBin, origHooksAbs)
+	if err := harness.WriteFileAtomic(preCommitPath, []byte(preCommitContent), 0755); err != nil {
 		return fmt.Errorf("写入 pre-commit 脚本失败: %w", err)
 	}
 
-	// 3. 写入 pre-push (同上先备份既有非托管钩子)
+	// 4. 写入 pre-push
 	prePushPath := filepath.Join(hookDir, "pre-push")
 	if err := backupExistingHook(prePushPath); err != nil {
 		return err
 	}
-	if err := harness.WriteFileAtomic(prePushPath, []byte(prePushScript), 0755); err != nil {
+	prePushContent := renderHookScript(prePushScriptTemplate, agateBin, origHooksAbs)
+	if err := harness.WriteFileAtomic(prePushPath, []byte(prePushContent), 0755); err != nil {
 		return fmt.Errorf("写入 pre-push 脚本失败: %w", err)
 	}
 
-	// 4. 配置本地 core.hooksPath
-	cmd := exec.Command("git", "config", "--local", "core.hooksPath", hookDir)
+	// 5. 配置本地 core.hooksPath 为规范化绝对路径，确保主工作树、子目录及 linked worktree 解析到同一位置
+	configHookPath := filepath.ToSlash(hookDir)
+	if absDir, absErr := filepath.Abs(hookDir); absErr == nil {
+		if realDir, realErr := filepath.EvalSymlinks(absDir); realErr == nil {
+			configHookPath = filepath.ToSlash(realDir)
+		} else {
+			configHookPath = filepath.ToSlash(absDir)
+		}
+	}
+	cmd := exec.Command("git", "config", "--local", "core.hooksPath", configHookPath)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("配置 git core.hooksPath 失败: %w", err)
 	}
@@ -184,7 +509,7 @@ func InstallPreCommitHook() error {
 	return InstallHooks()
 }
 
-// UninstallHooks 卸载私有 Hook 配置与物理脚本，绝不破坏用户其它自定义钩子
+// UninstallHooks 卸载私有 Hook 配置与物理脚本，绝不破坏用户其它自定义钩子或用户后来改写的 core.hooksPath
 func UninstallHooks() error {
 	gitCommonDir, err := GetGitCommonDir()
 	if err != nil {
@@ -192,23 +517,70 @@ func UninstallHooks() error {
 	}
 
 	hookDir := filepath.Join(gitCommonDir, "custom-hooks")
-	origHooksPathFile := filepath.Join(hookDir, ".agate_orig_hooks_path")
+	metaPath := filepath.Join(hookDir, hooksMetaFileName)
+	origHooksPathFile := filepath.Join(hookDir, legacyOrigHooksFileName)
 
-	// 1. 恢复或清理 core.hooksPath
-	if origContent, err := os.ReadFile(origHooksPathFile); err == nil {
-		oldPath := strings.TrimSpace(string(origContent))
-		if oldPath != "" {
-			_ = exec.Command("git", "config", "--local", "core.hooksPath", oldPath).Run()
-		} else {
-			_ = exec.Command("git", "config", "--local", "--unset", "core.hooksPath").Run()
+	var meta hooksInstallMeta
+	hasMeta := false
+	if data, readErr := os.ReadFile(metaPath); readErr == nil {
+		if jsonErr := json.Unmarshal(data, &meta); jsonErr == nil {
+			hasMeta = true
 		}
-		_ = os.Remove(origHooksPathFile)
-	} else {
-		_ = exec.Command("git", "config", "--local", "--unset", "core.hooksPath").Run()
 	}
 
-	// 2. 精准清理: 先还原安装前的自定义钩子备份, 再移除 agate 托管钩子,
-	//    非 agate 管理的用户钩子 (无标识行且无备份) 完好保留
+	// 1. 仅当本地 core.hooksPath 仍归 Agate 所有时才恢复或清除配置，防止误删用户或第三方设置
+	localVal, hasLocal, cfgErr := resolveGitConfigValue(".", true, "core.hooksPath")
+	if cfgErr != nil {
+		return cfgErr
+	}
+	if hasLocal {
+		currentEffective := resolveEffectiveHookDir(".", gitCommonDir, localVal)
+		ownedByAgate := samePhysicalPath(currentEffective, hookDir) ||
+			(meta.ManagedHooksDir != "" && samePhysicalPath(currentEffective, meta.ManagedHooksDir))
+
+		if ownedByAgate {
+			if hasMeta {
+				restorePath := ""
+				if meta.HadLocalConfig && strings.TrimSpace(meta.LocalHooksPath) != "" {
+					restorePath = strings.TrimSpace(meta.LocalHooksPath)
+				} else if origContent, readLegacyErr := os.ReadFile(origHooksPathFile); readLegacyErr == nil {
+					cand := strings.TrimSpace(string(origContent))
+					if cand != "" && !samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, cand), hookDir) {
+						restorePath = cand
+					}
+				}
+				if restorePath != "" {
+					if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", restorePath).CombinedOutput(); runErr != nil {
+						return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", restorePath, strings.TrimSpace(string(out)), runErr)
+					}
+				} else {
+					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+					}
+				}
+			} else if origContent, err := os.ReadFile(origHooksPathFile); err == nil {
+				oldPath := strings.TrimSpace(string(origContent))
+				if oldPath != "" {
+					if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", oldPath).CombinedOutput(); runErr != nil {
+						return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", oldPath, strings.TrimSpace(string(out)), runErr)
+					}
+				} else {
+					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+					}
+				}
+			} else {
+				// 仅在 hookDir 中确实存在 Agate 托管脚本时才解除该指向，否则跳过
+				if hasAnyAgateScript(hookDir) {
+					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+					}
+				}
+			}
+		}
+	}
+
+	// 2. 精准清理: 先还原安装前的自定义钩子备份, 再移除 agate 托管钩子及代理脚本
 	restoreHookBackups(hookDir)
 	for _, name := range []string{"pre-commit", "pre-push"} {
 		p := filepath.Join(hookDir, name)
@@ -218,6 +590,13 @@ func UninstallHooks() error {
 			}
 		}
 	}
+	for _, name := range meta.ProxiedHooks {
+		p := filepath.Join(hookDir, name)
+		if content, err := os.ReadFile(p); err == nil && strings.Contains(string(content), agateHookProxyMarker) {
+			_ = os.Remove(p)
+		}
+	}
+	_ = os.Remove(metaPath)
 	_ = os.Remove(origHooksPathFile)
 
 	// 3. 仅当目录为空时，才安全移除 custom-hooks 目录
@@ -227,6 +606,16 @@ func UninstallHooks() error {
 	}
 
 	return nil
+}
+
+func hasAnyAgateScript(hookDir string) bool {
+	for _, name := range []string{"pre-commit", "pre-push"} {
+		p := filepath.Join(hookDir, name)
+		if content, err := os.ReadFile(p); err == nil && isAgateManagedHook(string(content)) {
+			return true
+		}
+	}
+	return false
 }
 
 // UninstallPreCommitHook 向后兼容别名
@@ -261,24 +650,19 @@ func GetHookStatus(dir ...string) (HookStatusInfo, error) {
 	}
 	status.IsGitRepo = true
 
-	// 查询 core.hooksPath
-	cfgCmd := exec.Command("git", "config", "--local", "core.hooksPath")
-	cfgCmd.Dir = workDir
-	if out, err := cfgCmd.Output(); err == nil {
-		status.HooksPath = strings.TrimSpace(string(out))
+	// 按 Git 配置优先级读取实际生效的 core.hooksPath
+	hooksPathVal, _, cfgErr := resolveGitConfigValue(workDir, false, "core.hooksPath")
+	if cfgErr != nil {
+		return status, cfgErr
 	}
+	status.HooksPath = hooksPathVal
 
 	gitCommonDir, err := GetGitCommonDir(workDir)
 	if err != nil {
 		return status, err
 	}
 
-	effectiveHookDir := status.HooksPath
-	if effectiveHookDir == "" {
-		effectiveHookDir = filepath.Join(gitCommonDir, "hooks")
-	} else if !filepath.IsAbs(effectiveHookDir) {
-		effectiveHookDir = filepath.Join(workDir, effectiveHookDir)
-	}
+	effectiveHookDir := resolveEffectiveHookDir(workDir, gitCommonDir, status.HooksPath)
 
 	// 检查 pre-commit
 	preCommitPath := filepath.Join(effectiveHookDir, "pre-commit")
@@ -297,27 +681,80 @@ func GetHookStatus(dir ...string) (HookStatusInfo, error) {
 	return status, nil
 }
 
-// GetStagedFiles 返回当前 Git 暂存区 (Index) 中变动的文件列表 (过滤已删除文件)
-func GetStagedFiles(dir ...string) ([]string, error) {
+// StagedChange 表示 Git 暂存区 (Index) 中的单条变更记录
+type StagedChange struct {
+	Status  string // A, C, M, R, D, T 等 Git 状态首字母
+	Path    string // 标准化正斜杠相对路径
+	OldPath string // 重命名或复制时的源路径
+}
+
+// GetStagedChanges 使用 NUL 分隔精准读取 Git 暂存区全部变更状态与路径（含删除、类型变更、空白与 Unicode 路径）
+func GetStagedChanges(dir ...string) ([]StagedChange, error) {
 	workDir := "."
 	if len(dir) > 0 && dir[0] != "" {
 		workDir = dir[0]
 	}
 
-	cmd := exec.Command("git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACMR")
+	cmd := exec.Command("git", "-c", "core.quotepath=false", "diff", "--cached", "--name-status", "-z")
 	cmd.Dir = workDir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("读取 Git 暂存区失败: %w", err)
 	}
 
-	var files []string
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if trimmed != "" {
-			files = append(files, filepath.ToSlash(trimmed))
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	tokens := bytes.Split(out, []byte{0})
+	var changes []StagedChange
+	for i := 0; i < len(tokens); {
+		rawStatus := string(tokens[i])
+		i++
+		if rawStatus == "" {
+			continue
 		}
+		statusCode := rawStatus[:1]
+		if i >= len(tokens) {
+			return nil, fmt.Errorf("解析 Git 暂存区输出失败: 缺少路径字段 (%q)", rawStatus)
+		}
+		firstPath := filepath.ToSlash(string(tokens[i]))
+		i++
+
+		if statusCode == "R" || statusCode == "C" {
+			if i >= len(tokens) {
+				return nil, fmt.Errorf("解析 Git 暂存区重命名输出失败: 缺少目标路径 (%q)", firstPath)
+			}
+			newPath := filepath.ToSlash(string(tokens[i]))
+			i++
+			changes = append(changes, StagedChange{
+				Status:  statusCode,
+				OldPath: firstPath,
+				Path:    newPath,
+			})
+			continue
+		}
+
+		changes = append(changes, StagedChange{
+			Status: statusCode,
+			Path:   firstPath,
+		})
+	}
+	return changes, nil
+}
+
+// GetStagedFiles 返回当前 Git 暂存区 (Index) 中非删除变动的文件列表
+func GetStagedFiles(dir ...string) ([]string, error) {
+	changes, err := GetStagedChanges(dir...)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, ch := range changes {
+		if ch.Status == "D" || ch.Path == "" {
+			continue
+		}
+		files = append(files, ch.Path)
 	}
 	return files, nil
 }

@@ -25,6 +25,8 @@ jobs:
       - name: Build Agate
         run: go build -mod=vendor -o agate ./main.go
       - name: Run Agate verification
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: ./agate ci verify
       - name: Upload Agate report
         if: always()
