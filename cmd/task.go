@@ -248,7 +248,7 @@ var taskHandoverCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("任务交接失败: %w", err)
 		}
-		if !flagTaskSkipVerify {
+		if !flagTaskSkipVerify && testExecuted && testPassed {
 			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
 				return clrErr
 			}
@@ -400,16 +400,34 @@ var taskDoneCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("任务归档失败: %w", err)
 		}
-		if !flagTaskSkipVerify {
+		if !flagTaskSkipVerify && testExecuted && testPassed {
 			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
 				return clrErr
 			}
 		}
 
-		cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]\033[0m\n")
-		cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
-		cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
-		cmd.Printf("  租约锁已彻底释放，工程已具备正式上线/合并条件。\033[0m\n")
+		switch manifest.VerifyMode {
+		case "reverified":
+			cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]\033[0m\n")
+			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
+			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
+			cmd.Printf("  租约锁已彻底释放，工程已通过完整静态与动态自检，具备正式上线/合并条件。\033[0m\n")
+		case "reused":
+			cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]（已核验并复用测试角色完整验收物证）\033[0m\n")
+			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
+			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
+			cmd.Printf("  租约锁已彻底释放，前序测试验收物证与当前快照校验一致。\033[0m\n")
+		case "static_only":
+			cmd.Printf("  \033[93m[!] 任务已归档为 [DONE]（PARTIAL：仅完成静态合规检查，未执行动态测试）\033[0m\n")
+			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
+			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
+			cmd.Printf("  租约锁已释放；未包含动态测试通过物证，不可仅凭本次归档判定具备正式上线/合并条件。\n")
+		default:
+			cmd.Printf("  \033[93m[!] 任务已应急归档为 [DONE]（SKIPPED：已通过 --skip-verify 跳过验证）\033[0m\n")
+			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
+			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
+			cmd.Printf("  租约锁已释放；本次跳过安全与测试门禁，不具备正式上线/合并条件。\n")
+		}
 		return nil
 	},
 }

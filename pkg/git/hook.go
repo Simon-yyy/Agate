@@ -85,6 +85,7 @@ if [ "$is_authorized" -eq 0 ]; then
 fi
 
 # 2. 捕获 Git pre-push stdin 待推送引用列表，用于绑定目标提交快照及透传第三方 Hook
+REMOTE_NAME="${1:-}"
 push_refs=""
 if [ ! -t 0 ]; then
     push_refs=$(cat)
@@ -115,9 +116,22 @@ while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do
             exit 1
         fi
         if [ -n "$remote_oid" ] && [ "$remote_oid" != "$ZERO_OID" ] && git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
-            range_commits=$(git rev-list "${remote_oid}..${target_commit}" 2>/dev/null || true)
+            if ! range_commits=$(git rev-list "${remote_oid}..${target_commit}" 2>/dev/null); then
+                echo -e "\n\033[91m[FAIL] pre-push 阻断: 枚举待推送历史提交范围 (${remote_oid}..${target_commit}) 失败，禁止退化为仅验证尖端！\033[0m" >&2
+                exit 1
+            fi
         else
-            range_commits=$(git rev-list "${target_commit}" --not --remotes 2>/dev/null || true)
+            if [ -n "$REMOTE_NAME" ] && [ -n "$(git for-each-ref --count=1 "refs/remotes/${REMOTE_NAME}" 2>/dev/null || true)" ]; then
+                if ! range_commits=$(git rev-list "${target_commit}" --not --glob="refs/remotes/${REMOTE_NAME}/*" 2>/dev/null); then
+                    echo -e "\n\033[91m[FAIL] pre-push 阻断: 枚举待推送至 ${REMOTE_NAME} 的历史提交 (${target_commit}) 失败，禁止退化为仅验证尖端！\033[0m" >&2
+                    exit 1
+                fi
+            else
+                if ! range_commits=$(git rev-list "${target_commit}" 2>/dev/null); then
+                    echo -e "\n\033[91m[FAIL] pre-push 阻断: 枚举待推送新增历史提交 (${target_commit}) 失败，禁止退化为仅验证尖端！\033[0m" >&2
+                    exit 1
+                fi
+            fi
         fi
         for oid in $range_commits; do
             append_commit "$oid"
@@ -229,20 +243,43 @@ func backupExistingHook(hookPath string) error {
 	return nil
 }
 
+// restoreHookBackupFile 还原单个既有自定义钩子备份；当 Rename 与兜底 Copy 均失败时严禁删除原备份文件
+func restoreHookBackupFile(bak, dst string, renameFn func(string, string) error, copyFn func(string, string) error) error {
+	if _, err := os.Stat(bak); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("检查自定义钩子备份失败 [%s]: %w", bak, err)
+	}
+	if dstContent, err := os.ReadFile(dst); err == nil {
+		if !isAgateManagedHook(string(dstContent)) {
+			fmt.Printf("  \033[93m[!] 检测到目标钩子 [%s] 已被用户自定义替换，跳过恢复早期备份 [%s]\033[0m\n", dst, bak)
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("检查目标钩子归属失败 [%s]: %w", dst, err)
+	}
+	if renameErr := renameFn(bak, dst); renameErr != nil {
+		if copyErr := copyFn(bak, dst); copyErr != nil {
+			return fmt.Errorf("还原自定义钩子备份失败 [%s -> %s]（已保留原备份文件）: rename=%v; copy=%w", bak, dst, renameErr, copyErr)
+		}
+		if rmErr := os.Remove(bak); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("已还原钩子 [%s]，但清理备份文件 [%s] 失败: %w", dst, bak, rmErr)
+		}
+	}
+	return nil
+}
+
 // restoreHookBackups 在卸载时还原安装前的自定义钩子备份 (SPEC 3.2.1: 精准清理还原)
-func restoreHookBackups(hookDir string) {
+func restoreHookBackups(hookDir string) error {
 	for _, name := range []string{"pre-commit", "pre-push"} {
 		p := filepath.Join(hookDir, name)
 		bak := p + ".agate.bak"
-		if _, err := os.Stat(bak); err != nil {
-			continue
-		}
-		// 还原备份 (覆盖 agate 钩子或空位)
-		if err := os.Rename(bak, p); err != nil {
-			_ = harness.CopyFile(bak, p) // 跨卷兜底
-			_ = os.Remove(bak)
+		if err := restoreHookBackupFile(bak, p, os.Rename, harness.CopyFile); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func resolveGitConfigValue(workDir string, localOnly bool, key string) (val string, present bool, err error) {
@@ -509,6 +546,9 @@ func InstallPreCommitHook() error {
 	return InstallHooks()
 }
 
+// restoreHookBackupsInDir 允许单测注入的钩子备份还原入口
+var restoreHookBackupsFn = restoreHookBackups
+
 // UninstallHooks 卸载私有 Hook 配置与物理脚本，绝不破坏用户其它自定义钩子或用户后来改写的 core.hooksPath
 func UninstallHooks() error {
 	gitCommonDir, err := GetGitCommonDir()
@@ -528,60 +568,66 @@ func UninstallHooks() error {
 		}
 	}
 
-	// 1. 仅当本地 core.hooksPath 仍归 Agate 所有时才恢复或清除配置，防止误删用户或第三方设置
+	// 1. 仅当本地 core.hooksPath 仍归 Agate 所有时才需要还原备份与撤销配置，防止误删用户或第三方设置
 	localVal, hasLocal, cfgErr := resolveGitConfigValue(".", true, "core.hooksPath")
 	if cfgErr != nil {
 		return cfgErr
 	}
+	ownedByAgate := false
 	if hasLocal {
 		currentEffective := resolveEffectiveHookDir(".", gitCommonDir, localVal)
-		ownedByAgate := samePhysicalPath(currentEffective, hookDir) ||
+		ownedByAgate = samePhysicalPath(currentEffective, hookDir) ||
 			(meta.ManagedHooksDir != "" && samePhysicalPath(currentEffective, meta.ManagedHooksDir))
+	}
 
-		if ownedByAgate {
-			if hasMeta {
-				restorePath := ""
-				if meta.HadLocalConfig && strings.TrimSpace(meta.LocalHooksPath) != "" {
-					restorePath = strings.TrimSpace(meta.LocalHooksPath)
-				} else if origContent, readLegacyErr := os.ReadFile(origHooksPathFile); readLegacyErr == nil {
-					cand := strings.TrimSpace(string(origContent))
-					if cand != "" && !samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, cand), hookDir) {
-						restorePath = cand
-					}
+	// 2. G03: 在还原前记录是否存在 Agate 托管脚本，先还原备份；若恢复失败则立即中止，绝不先行切换 core.hooksPath 留下半卸载状态
+	hadManagedScript := hasAnyAgateScript(hookDir)
+	if err := restoreHookBackupsFn(hookDir); err != nil {
+		return err
+	}
+
+	// 3. 备份安全还原后，再恢复或撤销本地 core.hooksPath
+	if ownedByAgate {
+		if hasMeta {
+			restorePath := ""
+			if meta.HadLocalConfig && strings.TrimSpace(meta.LocalHooksPath) != "" {
+				restorePath = strings.TrimSpace(meta.LocalHooksPath)
+			} else if origContent, readLegacyErr := os.ReadFile(origHooksPathFile); readLegacyErr == nil {
+				cand := strings.TrimSpace(string(origContent))
+				if cand != "" && !samePhysicalPath(resolveEffectiveHookDir(".", gitCommonDir, cand), hookDir) {
+					restorePath = cand
 				}
-				if restorePath != "" {
-					if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", restorePath).CombinedOutput(); runErr != nil {
-						return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", restorePath, strings.TrimSpace(string(out)), runErr)
-					}
-				} else {
-					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
-						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
-					}
-				}
-			} else if origContent, err := os.ReadFile(origHooksPathFile); err == nil {
-				oldPath := strings.TrimSpace(string(origContent))
-				if oldPath != "" {
-					if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", oldPath).CombinedOutput(); runErr != nil {
-						return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", oldPath, strings.TrimSpace(string(out)), runErr)
-					}
-				} else {
-					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
-						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
-					}
+			}
+			if restorePath != "" {
+				if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", restorePath).CombinedOutput(); runErr != nil {
+					return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", restorePath, strings.TrimSpace(string(out)), runErr)
 				}
 			} else {
-				// 仅在 hookDir 中确实存在 Agate 托管脚本时才解除该指向，否则跳过
-				if hasAnyAgateScript(hookDir) {
-					if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
-						return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
-					}
+				if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+					return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+				}
+			}
+		} else if origContent, err := os.ReadFile(origHooksPathFile); err == nil {
+			oldPath := strings.TrimSpace(string(origContent))
+			if oldPath != "" {
+				if out, runErr := exec.Command("git", "config", "--local", "core.hooksPath", oldPath).CombinedOutput(); runErr != nil {
+					return fmt.Errorf("恢复原 core.hooksPath (%s) 失败: %s: %w", oldPath, strings.TrimSpace(string(out)), runErr)
+				}
+			} else {
+				if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+					return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
+				}
+			}
+		} else {
+			if hadManagedScript {
+				if out, runErr := exec.Command("git", "config", "--local", "--unset", "core.hooksPath").CombinedOutput(); runErr != nil {
+					return fmt.Errorf("取消 core.hooksPath 配置失败: %s: %w", strings.TrimSpace(string(out)), runErr)
 				}
 			}
 		}
 	}
 
-	// 2. 精准清理: 先还原安装前的自定义钩子备份, 再移除 agate 托管钩子及代理脚本
-	restoreHookBackups(hookDir)
+	// 4. 精准清理 agate 托管钩子及代理脚本
 	for _, name := range []string{"pre-commit", "pre-push"} {
 		p := filepath.Join(hookDir, name)
 		if content, err := os.ReadFile(p); err == nil {

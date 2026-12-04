@@ -1,9 +1,11 @@
 package prompt
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -16,13 +18,14 @@ func init() {
 }
 
 type claudeEventBody struct {
-	SessionID string
-	TurnID    string
-	Prompt    string
-	Response  string
-	ToolName  string
-	ToolInput map[string]any
-	Success   *bool
+	SessionID      string
+	TurnID         string
+	Prompt         string
+	Response       string
+	TranscriptPath string
+	ToolName       string
+	ToolInput      map[string]any
+	Success        *bool
 }
 
 func decodeClaudeBody(payload []byte) (claudeEventBody, error) {
@@ -34,12 +37,13 @@ func decodeClaudeBody(payload []byte) (claudeEventBody, error) {
 		return claudeEventBody{}, fmt.Errorf("无效载荷: %w", err)
 	}
 	body := claudeEventBody{
-		SessionID: firstMapString(raw, "session_id", "sessionId"),
-		TurnID:    firstMapString(raw, "turn_id", "turnId"),
-		Prompt:    firstMapString(raw, "prompt", "user_prompt"),
-		Response:  firstMapString(raw, "response", "last_assistant_message"),
-		ToolName:  firstMapString(raw, "tool_name", "toolName"),
-		Success:   mapBoolPtr(raw, "success"),
+		SessionID:      firstMapString(raw, "session_id", "sessionId"),
+		TurnID:         firstMapString(raw, "turn_id", "turnId"),
+		Prompt:         firstMapString(raw, "prompt", "user_prompt"),
+		Response:       firstMapString(raw, "response", "last_assistant_message"),
+		TranscriptPath: firstMapString(raw, "transcript_path", "transcriptPath"),
+		ToolName:       firstMapString(raw, "tool_name", "toolName"),
+		Success:        mapBoolPtr(raw, "success"),
 	}
 	if input := firstMapObject(raw, "tool_input", "toolInput"); input != nil {
 		body.ToolInput = input
@@ -66,6 +70,10 @@ func (a *ClaudeAdapter) Decode(eventName string, payload []byte) (NativeEvent, e
 		if strings.TrimSpace(event.Text) == "" {
 			return event, fmt.Errorf("缺少自然语言指令")
 		}
+		if stepCount, _, _, ok := scanClaudeTranscript(body.TranscriptPath); ok {
+			event.StepIndex = stepCount
+			event.HasStepBound = true
+		}
 
 	case "PreToolUse":
 		event.Kind = NativeEventBeforeTool
@@ -91,6 +99,18 @@ func (a *ClaudeAdapter) Decode(eventName string, payload []byte) (NativeEvent, e
 	case "Stop":
 		event.Kind = NativeEventResponseCompleted
 		event.Text = body.Response
+		if _, userText, assistantText, assistantLine, ok := scanClaudeTranscriptStop(body.TranscriptPath); ok {
+			if userText != "" {
+				event.UserInput = userText
+			}
+			if assistantLine > 0 {
+				event.StepIndex = assistantLine
+				event.HasStepBound = true
+			}
+			if strings.TrimSpace(event.Text) == "" && assistantText != "" {
+				event.Text = assistantText
+			}
+		}
 
 	default:
 		return NativeEvent{}, fmt.Errorf("%w: 宿主 claude 不支持事件 %q", ErrUnsupportedHookTarget, eventName)
@@ -195,4 +215,108 @@ func mapBoolPtr(raw map[string]any, key string) *bool {
 	default:
 		return nil
 	}
+}
+
+func scanClaudeTranscript(path string) (lineCount int, lastUser string, lastAssistant string, ok bool) {
+	u, a, _, found := scanClaudeTranscriptDetails(path)
+	if !found {
+		return 0, "", "", false
+	}
+	return u.totalLines, u.userText, a, true
+}
+
+func scanClaudeTranscriptStop(path string) (totalLines int, userText string, assistantText string, assistantLine int, ok bool) {
+	u, a, aLine, found := scanClaudeTranscriptDetails(path)
+	if !found {
+		return 0, "", "", 0, false
+	}
+	return u.totalLines, u.userText, a, aLine, true
+}
+
+type claudeTranscriptMeta struct {
+	totalLines int
+	userText   string
+}
+
+func scanClaudeTranscriptDetails(path string) (claudeTranscriptMeta, string, int, bool) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return claudeTranscriptMeta{}, "", 0, false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return claudeTranscriptMeta{}, "", 0, false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	totalLines := 0
+	lastUserLine := 0
+	lastUserText := ""
+	lastAssistantLine := 0
+	lastAssistantText := ""
+
+	for scanner.Scan() {
+		raw := bytes.TrimSpace(scanner.Bytes())
+		if len(raw) == 0 {
+			continue
+		}
+		totalLines++
+		var entry map[string]any
+		if json.Unmarshal(raw, &entry) != nil {
+			continue
+		}
+		role := strings.ToLower(firstMapString(entry, "type", "role"))
+		if role == "" {
+			if msgObj := firstMapObject(entry, "message"); msgObj != nil {
+				role = strings.ToLower(firstMapString(msgObj, "role", "type"))
+			}
+		}
+		text := extractClaudeTranscriptText(entry)
+		switch role {
+		case "user", "human":
+			if text != "" {
+				lastUserLine = totalLines
+				lastUserText = text
+				lastAssistantLine = 0
+				lastAssistantText = ""
+			}
+		case "assistant", "model":
+			if text != "" && totalLines > lastUserLine {
+				lastAssistantLine = totalLines
+				lastAssistantText = text
+			}
+		}
+	}
+	if scanner.Err() != nil {
+		return claudeTranscriptMeta{}, "", 0, false
+	}
+	return claudeTranscriptMeta{totalLines: totalLines, userText: lastUserText}, lastAssistantText, lastAssistantLine, true
+}
+
+func extractClaudeTranscriptText(entry map[string]any) string {
+	if s := firstMapString(entry, "text", "content", "prompt", "response"); s != "" {
+		return s
+	}
+	if msgObj := firstMapObject(entry, "message"); msgObj != nil {
+		if s := firstMapString(msgObj, "text"); s != "" {
+			return s
+		}
+		switch content := msgObj["content"].(type) {
+		case string:
+			return strings.TrimSpace(content)
+		case []any:
+			var parts []string
+			for _, item := range content {
+				if m, ok := item.(map[string]any); ok {
+					if t := firstMapString(m, "text", "content"); t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+			return strings.TrimSpace(strings.Join(parts, "\n"))
+		}
+	}
+	return ""
 }

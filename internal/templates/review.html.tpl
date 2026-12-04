@@ -130,6 +130,11 @@
       color: var(--fail);
       border: 1px solid var(--fail-border);
     }
+    .meta-badge.partial {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border: 1px solid var(--warn-border);
+    }
 
     /* 元数据矩阵 */
     .meta-grid {
@@ -305,6 +310,8 @@
       <div>
         {{if eq .Status "PASS"}}
         <span class="meta-badge pass">✔ PASS 准予交付</span>
+        {{else if eq .Status "PARTIAL"}}
+        <span class="meta-badge partial">⚠ PARTIAL 仅部分核验（不可作为完整交付凭单）</span>
         {{else}}
         <span class="meta-badge fail">✖ FAIL 阻断拦截</span>
         {{end}}

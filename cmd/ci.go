@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,51 +17,163 @@ var (
 	flagCIHead string
 )
 
+func shortCommitLabel(sha string) string {
+	sha = strings.TrimSpace(sha)
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func resolveCommitSHA(workDir, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return ""
+	}
+	cmd := exec.Command("git", "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	cmd.Dir = workDir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func resolveMergeBase(workDir, baseRef, headRef string) string {
+	baseRef = strings.TrimSpace(baseRef)
+	headRef = strings.TrimSpace(headRef)
+	if baseRef == "" || headRef == "" || strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
+		return ""
+	}
+	cmd := exec.Command("git", "merge-base", baseRef, headRef)
+	cmd.Dir = workDir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func readGitHubEventPRSHAs() (baseSHA, headSHA string) {
+	eventPath := strings.TrimSpace(os.Getenv("GITHUB_EVENT_PATH"))
+	if eventPath == "" {
+		return "", ""
+	}
+	raw, err := os.ReadFile(eventPath)
+	if err != nil {
+		return "", ""
+	}
+	var payload struct {
+		PullRequest struct {
+			Base struct {
+				SHA string `json:"sha"`
+			} `json:"base"`
+			Head struct {
+				SHA string `json:"sha"`
+			} `json:"head"`
+		} `json:"pull_request"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(payload.PullRequest.Base.SHA), strings.TrimSpace(payload.PullRequest.Head.SHA)
+}
+
+func resolveCIExplicitHead(headFlag string) string {
+	_, eventPRHead := readGitHubEventPRSHAs()
+	return firstNonEmptyCI(
+		headFlag,
+		os.Getenv("CI_COMMIT_SHA"),
+		os.Getenv("GITHUB_SHA"),
+		os.Getenv("GITHUB_PR_HEAD_SHA"),
+		eventPRHead,
+	)
+}
+
 func resolveCIDiffRange(workDir, baseFlag, headFlag string) (base, head, source string) {
+	eventPRBase, eventPRHead := readGitHubEventPRSHAs()
+	prBaseSHA := firstNonEmptyCI(os.Getenv("GITHUB_PR_BASE_SHA"), eventPRBase)
+	prHeadSHA := firstNonEmptyCI(os.Getenv("GITHUB_PR_HEAD_SHA"), eventPRHead)
+
 	base = strings.TrimSpace(baseFlag)
 	head = strings.TrimSpace(headFlag)
 	if base != "" && head != "" {
-		return base, head, fmt.Sprintf("CI 显式范围 (%s..%s)", base, head)
+		resolvedBase := resolveCommitSHA(workDir, base)
+		if resolvedBase != "" {
+			base = resolvedBase
+		}
+		resolvedHead := resolveCommitSHA(workDir, head)
+		if resolvedHead != "" {
+			head = resolvedHead
+		}
+		return base, head, fmt.Sprintf("CI 显式范围 (%s..%s)", shortCommitLabel(base), shortCommitLabel(head))
 	}
 
 	if head == "" {
-		head = strings.TrimSpace(os.Getenv("CI_COMMIT_SHA"))
-	}
-	if head == "" {
-		head = strings.TrimSpace(os.Getenv("GITHUB_SHA"))
+		head = firstNonEmptyCI(os.Getenv("CI_COMMIT_SHA"), os.Getenv("GITHUB_SHA"), prHeadSHA)
 	}
 	if head == "" {
 		head = "HEAD"
 	}
+	if resolvedHead := resolveCommitSHA(workDir, head); resolvedHead != "" {
+		head = resolvedHead
+	}
+
+	if base != "" {
+		if resolvedBase := resolveCommitSHA(workDir, base); resolvedBase != "" {
+			base = resolvedBase
+		}
+		return base, head, fmt.Sprintf("CI 显式范围 (%s..%s)", shortCommitLabel(base), shortCommitLabel(head))
+	}
 
 	zeroSHA := "0000000000000000000000000000000000000000"
-	// 1. GitHub Actions PR / Push
-	if base == "" {
-		if ref := strings.TrimSpace(os.Getenv("GITHUB_BASE_REF")); ref != "" {
-			for _, candidate := range []string{"origin/" + ref, ref} {
-				if commitExists(workDir, candidate) {
-					return candidate, head, fmt.Sprintf("GitHub PR 基线 (%s..%s)", candidate, head)
+	// 1. GitHub Actions PR / Push（优先使用不可变 PR 事件基线 SHA / 合并提交双父基线，绝不优先依赖可漂移分支）
+	if prBaseSHA != "" && prBaseSHA != zeroSHA && commitExists(workDir, prBaseSHA) {
+		if resolvedPRBase := resolveCommitSHA(workDir, prBaseSHA); resolvedPRBase != "" {
+			if mb := resolveMergeBase(workDir, resolvedPRBase, head); mb != "" {
+				return mb, head, fmt.Sprintf("GitHub PR 不可变基线 (%s..%s)", shortCommitLabel(mb), shortCommitLabel(head))
+			}
+			return resolvedPRBase, head, fmt.Sprintf("GitHub PR 基线 (%s..%s)", shortCommitLabel(resolvedPRBase), shortCommitLabel(head))
+		}
+	}
+	if os.Getenv("GITHUB_BASE_REF") != "" && commitExists(workDir, head+"^2") {
+		if firstParent := resolveCommitSHA(workDir, head+"^1"); firstParent != "" {
+			return firstParent, head, fmt.Sprintf("GitHub PR 合并提交基线 (%s..%s)", shortCommitLabel(firstParent), shortCommitLabel(head))
+		}
+	}
+	if ref := strings.TrimSpace(os.Getenv("GITHUB_BASE_REF")); ref != "" {
+		for _, candidate := range []string{"origin/" + ref, ref} {
+			if commitExists(workDir, candidate) {
+				if mb := resolveMergeBase(workDir, candidate, head); mb != "" {
+					return mb, head, fmt.Sprintf("GitHub PR 合并基线 (%s -> %s..%s)", candidate, shortCommitLabel(mb), shortCommitLabel(head))
+				}
+				if candSHA := resolveCommitSHA(workDir, candidate); candSHA != "" {
+					return candSHA, head, fmt.Sprintf("GitHub PR 基线 (%s -> %s..%s)", candidate, shortCommitLabel(candSHA), shortCommitLabel(head))
 				}
 			}
 		}
-		if before := strings.TrimSpace(os.Getenv("GITHUB_EVENT_BEFORE")); before != "" && before != zeroSHA && commitExists(workDir, before) {
-			return before, head, fmt.Sprintf("GitHub Push 范围 (%s..%s)", before, head)
+	}
+	if before := strings.TrimSpace(os.Getenv("GITHUB_EVENT_BEFORE")); before != "" && before != zeroSHA && commitExists(workDir, before) {
+		if beforeSHA := resolveCommitSHA(workDir, before); beforeSHA != "" {
+			return beforeSHA, head, fmt.Sprintf("GitHub Push 范围 (%s..%s)", shortCommitLabel(beforeSHA), shortCommitLabel(head))
 		}
 	}
 
 	// 2. GitLab CI MR / Push
-	if base == "" {
-		if mrBase := strings.TrimSpace(os.Getenv("CI_MERGE_REQUEST_DIFF_BASE_SHA")); mrBase != "" && mrBase != zeroSHA && commitExists(workDir, mrBase) {
-			return mrBase, head, fmt.Sprintf("GitLab MR 基线 (%s..%s)", mrBase, head)
+	if mrBase := strings.TrimSpace(os.Getenv("CI_MERGE_REQUEST_DIFF_BASE_SHA")); mrBase != "" && mrBase != zeroSHA && commitExists(workDir, mrBase) {
+		if mrSHA := resolveCommitSHA(workDir, mrBase); mrSHA != "" {
+			return mrSHA, head, fmt.Sprintf("GitLab MR 基线 (%s..%s)", shortCommitLabel(mrSHA), shortCommitLabel(head))
 		}
-		if before := strings.TrimSpace(os.Getenv("CI_COMMIT_BEFORE_SHA")); before != "" && before != zeroSHA && commitExists(workDir, before) {
-			return before, head, fmt.Sprintf("GitLab Push 范围 (%s..%s)", before, head)
+	}
+	if before := strings.TrimSpace(os.Getenv("CI_COMMIT_BEFORE_SHA")); before != "" && before != zeroSHA && commitExists(workDir, before) {
+		if beforeSHA := resolveCommitSHA(workDir, before); beforeSHA != "" {
+			return beforeSHA, head, fmt.Sprintf("GitLab Push 范围 (%s..%s)", shortCommitLabel(beforeSHA), shortCommitLabel(head))
 		}
 	}
 
-	// 3. 回退到当前提交的父提交 HEAD~1..HEAD（若存在父提交）
-	if base == "" && commitExists(workDir, head+"~1") && commitExists(workDir, head) {
-		return head + "~1", head, fmt.Sprintf("CI 提交基线 (%s~1..%s)", head, head)
+	// 3. 回退到当前提交的父提交 HEAD~1..HEAD（锚定不可变 SHA）
+	if parentSHA := resolveCommitSHA(workDir, head+"~1"); parentSHA != "" && commitExists(workDir, head) {
+		return parentSHA, head, fmt.Sprintf("CI 提交基线 (%s..%s)", shortCommitLabel(parentSHA), shortCommitLabel(head))
 	}
 
 	return base, head, "CI 工作区"
@@ -92,11 +205,12 @@ var ciVerifyCmd = &cobra.Command{
 			workDir = repoRoot
 		}
 		base, head, src := resolveCIDiffRange(workDir, flagCIBase, flagCIHead)
+		explicitHead := resolveCIExplicitHead(flagCIHead)
 		if strings.TrimSpace(flagCIBase) != "" && (!commitExists(workDir, base) || !commitExists(workDir, head)) {
 			return fmt.Errorf("无法校验 CI Diff 范围: base=%q head=%q 不存在或不是有效提交", base, head)
 		}
-		if strings.TrimSpace(flagCIHead) != "" && !commitExists(workDir, head) {
-			return fmt.Errorf("无法校验 CI 目标提交: head=%q 不存在或不是有效提交", head)
+		if explicitHead != "" && !commitExists(workDir, head) {
+			return fmt.Errorf("无法校验 CI 目标提交: head=%q 不存在或不是有效提交，拒绝回退至当前工作树", head)
 		}
 
 		flagStrict = true
@@ -107,13 +221,22 @@ var ciVerifyCmd = &cobra.Command{
 		flagVerifyDiffBase = base
 		flagVerifyDiffHead = head
 		flagVerifyDiffSource = src
-		if strings.TrimSpace(flagCIHead) != "" {
+		if head != "" && commitExists(workDir, head) {
 			flagVerifyCommit = head
 		} else {
 			flagVerifyCommit = ""
 		}
 		return verifyCmd.RunE(verifyCmd, args)
 	},
+}
+
+func firstNonEmptyCI(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 var ciCmd = &cobra.Command{

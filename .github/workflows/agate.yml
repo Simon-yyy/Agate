@@ -27,6 +27,8 @@ jobs:
       - name: Run Agate verification
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./agate ci verify
       - name: Upload Agate report
         if: always()

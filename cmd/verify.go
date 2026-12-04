@@ -86,15 +86,19 @@ var verifyCmd = &cobra.Command{
 
 		// 检出目标快照：
 		// 1) --commit：基于只读 worktree 锁定待推送提交快照
-		// 2) --staged：在读取策略与静态审计之前先锁定不可变 git write-tree 快照，保证策略、审计、测试严格同源
+		// 2) --staged：在读取策略与静态审计之前先锁定不可变 git write-tree 快照，保证策略、审计、测试、报告严格同源
 		auditRoot := workDir
 		testRoot := workDir
 		configRoot := workDir
+		stagedBaseTreeOID := ""
 		stagedTreeOID := ""
+		lockedBranch := ""
+		lockedCommit := ""
+		lockedCommitRef := ""
 		var idxSnapErr error
 
 		if commitSpec := strings.TrimSpace(flagVerifyCommit); commitSpec != "" {
-			snapDir, cleanupSnap, snapErr := prepareCommitSnapshot(workDir, commitSpec)
+			snapDir, resolvedSHA, cleanupSnap, snapErr := prepareCommitSnapshot(workDir, commitSpec)
 			if snapErr != nil {
 				return snapErr
 			}
@@ -102,16 +106,48 @@ var verifyCmd = &cobra.Command{
 			auditRoot = snapDir
 			configRoot = snapDir
 			testRoot = snapDir
+			lockedCommitRef = resolvedSHA
+			shortSHA := resolvedSHA
+			if len(shortSHA) > 7 {
+				shortSHA = shortSHA[:7]
+			}
+			if shortOut, sErr := exec.Command("git", "-C", workDir, "rev-parse", "--short", resolvedSHA).Output(); sErr == nil {
+				if parsed := strings.TrimSpace(string(shortOut)); parsed != "" {
+					shortSHA = parsed
+				}
+			}
+			lockedCommit = shortSHA
+			lockedBranch = "commit:" + shortSHA
 			fmt.Fprintf(out, "  [i] 已锁定目标提交快照进行隔离验证: %s\n", commitSpec)
 		} else if flagStaged && git.IsGitRepo() {
-			idxSnapDir, treeOID, cleanupIdx, snapErr := prepareIndexSnapshot(workDir)
-			if snapErr != nil {
-				idxSnapErr = snapErr
+			baseTreeOID, baseErr := resolveBaseTreeOID(workDir)
+			if baseErr != nil {
+				idxSnapErr = baseErr
 			} else {
-				defer cleanupIdx()
-				stagedTreeOID = treeOID
-				configRoot = idxSnapDir
-				testRoot = idxSnapDir
+				idxSnapDir, treeOID, cleanupIdx, snapErr := prepareIndexSnapshot(workDir)
+				if snapErr != nil {
+					idxSnapErr = snapErr
+				} else {
+					defer cleanupIdx()
+					stagedBaseTreeOID = baseTreeOID
+					stagedTreeOID = treeOID
+					configRoot = idxSnapDir
+					testRoot = idxSnapDir
+					lockedBranch, lockedCommit, _ = git.GetGitMetadata(workDir)
+				}
+			}
+		}
+		if lockedCommit == "" && strings.TrimSpace(flagVerifyDiffHead) != "" {
+			if shortOut, sErr := exec.Command("git", "-C", workDir, "rev-parse", "--short", strings.TrimSpace(flagVerifyDiffHead)+"^{commit}").Output(); sErr == nil {
+				if shortSHA := strings.TrimSpace(string(shortOut)); shortSHA != "" {
+					lockedCommit = shortSHA
+					liveBranch, _, _ := git.GetGitMetadata(workDir)
+					if liveBranch != "" && liveBranch != "HEAD" {
+						lockedBranch = liveBranch
+					} else {
+						lockedBranch = "commit:" + shortSHA
+					}
+				}
 			}
 		}
 
@@ -155,8 +191,13 @@ var verifyCmd = &cobra.Command{
 					}
 				}
 				outPath, _, err := reporter.BuildReport(reporter.ReportOptions{
-					RootDir:       workDir,
-					Staged:        flagStaged,
+					RootDir:           workDir,
+					Staged:            flagStaged,
+					StagedBaseTreeOID: stagedBaseTreeOID,
+					StagedTreeOID:     stagedTreeOID,
+					CommitRef:         lockedCommitRef,
+					GitBranch:     lockedBranch,
+					GitCommit:     lockedCommit,
 					SkipGuard:     flagSkipGuard,
 					Shareable:     flagVerifyShareable,
 					DiffBase:      flagVerifyDiffBase,
@@ -199,9 +240,27 @@ var verifyCmd = &cobra.Command{
 
 		onSuccess := func(testExecuted bool, testPassed bool, dynamicStatus, dynamicReason, summary string) error {
 			elapsed := time.Since(startTime).Round(time.Millisecond)
+			incompleteCheck := flagSkipGuard || !testExecuted || !testPassed || dynamicStatus != reporter.CheckPassed
+			if streak >= 2 && flagResumeAfterBreak && incompleteCheck {
+				failMsg := fmt.Sprintf("两振熔断尚未解除：本次未执行完整静态与动态自检（%s），保留两振熔断计数 (%d) 不予清零", summary, streak)
+				fmt.Fprintf(out, "\033[91m[FAIL] %s (耗时: %v)\033[0m\n", failMsg, elapsed)
+				if reportErr := triggerReport(true, "", "", "", testExecuted, false, dynamicStatus, dynamicReason, failMsg); reportErr != nil {
+					return reportErr
+				}
+				return fmt.Errorf("%s", failMsg)
+			}
+
 			fmt.Fprintf(out, "\033[92m[PASS] %s (耗时: %v)\033[0m\n", summary, elapsed)
 			if reportErr := triggerReport(false, "", "", "", testExecuted, testPassed, dynamicStatus, dynamicReason, summary); reportErr != nil {
 				return reportErr
+			}
+			// G05: 仅当静态门禁未跳过且动态测试实际执行并通过时，才允许清零两振熔断计数；
+			// 空暂存、--skip-guard 或跳过动态测试（如 [SKIP:NO_TOOLCHAIN]）严禁解除熔断。
+			if incompleteCheck {
+				if streak > 0 {
+					fmt.Fprintln(out, "  [i] 本次未执行完整静态与动态自检（空暂存/跳过门禁或跳过动态测试），保留两振熔断计数不予清零")
+				}
+				return nil
 			}
 			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
 				return fmt.Errorf("自检通过，但清理两振熔断计数失败: %w", clrErr)
@@ -227,7 +286,7 @@ var verifyCmd = &cobra.Command{
 					return onFail(reporter.CheckBlocked, "", "", false, reporter.CheckSkipped, "Phase 0 安全红线拦截，未执行动态测试", "Phase 0 安全红线拦截", fmt.Errorf("触发安全护栏拦截"))
 				}
 			} else {
-				stagedChanges, err := getStagedChangesFromTree(workDir, stagedTreeOID)
+				stagedChanges, err := getStagedChangesFromTree(workDir, stagedBaseTreeOID, stagedTreeOID)
 				if err != nil {
 					latestAuditResult = &guard.AuditResult{}
 					return onFail(reporter.CheckFailed, "读取 Git 暂存区快照失败", err.Error(), false, reporter.CheckSkipped, "读取 Git 暂存区快照失败，未执行动态测试", fmt.Sprintf("读取 Git 暂存区失败: %v", err), err)
@@ -286,32 +345,32 @@ var verifyCmd = &cobra.Command{
 	},
 }
 
-func prepareCommitSnapshot(repoDir, commitRef string) (string, func(), error) {
+func prepareCommitSnapshot(repoDir, commitRef string) (string, string, func(), error) {
 	cleanRef := strings.TrimSpace(commitRef)
 	if cleanRef == "" || strings.HasPrefix(cleanRef, "-") {
-		return "", nil, fmt.Errorf("非法的目标提交引用: %q", commitRef)
+		return "", "", nil, fmt.Errorf("非法的目标提交引用: %q", commitRef)
 	}
 	revCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", cleanRef+"^{commit}")
 	revCmd.Dir = repoDir
 	revOut, err := revCmd.Output()
 	if err != nil {
-		return "", nil, fmt.Errorf("无法解析目标提交快照 %q: %w", cleanRef, err)
+		return "", "", nil, fmt.Errorf("无法解析目标提交快照 %q: %w", cleanRef, err)
 	}
 	resolvedCommit := strings.TrimSpace(string(revOut))
 	if resolvedCommit == "" {
-		return "", nil, fmt.Errorf("目标提交 %q 解析结果为空", cleanRef)
+		return "", "", nil, fmt.Errorf("目标提交 %q 解析结果为空", cleanRef)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "agate-verify-commit-*")
 	if err != nil {
-		return "", nil, fmt.Errorf("创建提交快照临时目录失败: %w", err)
+		return "", "", nil, fmt.Errorf("创建提交快照临时目录失败: %w", err)
 	}
 
 	wtCmd := exec.Command("git", "worktree", "add", "--detach", tmpDir, resolvedCommit)
 	wtCmd.Dir = repoDir
 	if out, wtErr := wtCmd.CombinedOutput(); wtErr != nil {
 		_ = os.RemoveAll(tmpDir)
-		return "", nil, fmt.Errorf("检出提交快照 %s 失败: %s: %w", resolvedCommit, strings.TrimSpace(string(out)), wtErr)
+		return "", "", nil, fmt.Errorf("检出提交快照 %s 失败: %s: %w", resolvedCommit, strings.TrimSpace(string(out)), wtErr)
 	}
 
 	cleanup := func() {
@@ -320,7 +379,23 @@ func prepareCommitSnapshot(repoDir, commitRef string) (string, func(), error) {
 		_ = rmCmd.Run()
 		_ = os.RemoveAll(tmpDir)
 	}
-	return tmpDir, cleanup, nil
+	return tmpDir, resolvedCommit, cleanup, nil
+}
+
+func resolveBaseTreeOID(repoDir string) (string, error) {
+	headCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+	headCmd.Dir = repoDir
+	if out, err := headCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return strings.TrimSpace(string(out)), nil
+	}
+	emptyCmd := exec.Command("git", "hash-object", "-t", "tree", "--stdin")
+	emptyCmd.Dir = repoDir
+	emptyCmd.Stdin = strings.NewReader("")
+	emptyOut, emptyErr := emptyCmd.Output()
+	if emptyErr != nil {
+		return "", fmt.Errorf("计算 Git 空树基准失败: %w", emptyErr)
+	}
+	return strings.TrimSpace(string(emptyOut)), nil
 }
 
 func prepareIndexSnapshot(repoDir string) (string, string, func(), error) {
@@ -378,21 +453,14 @@ func prepareIndexSnapshot(repoDir string) (string, string, func(), error) {
 	return tmpDir, treeOID, cleanup, nil
 }
 
-func getStagedChangesFromTree(repoDir, treeOID string) ([]git.StagedChange, error) {
-	baseRef := ""
-	headCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
-	headCmd.Dir = repoDir
-	if out, err := headCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
-		baseRef = strings.TrimSpace(string(out))
-	} else {
-		emptyCmd := exec.Command("git", "hash-object", "-t", "tree", "--stdin")
-		emptyCmd.Dir = repoDir
-		emptyCmd.Stdin = strings.NewReader("")
-		emptyOut, emptyErr := emptyCmd.Output()
-		if emptyErr != nil {
-			return nil, fmt.Errorf("计算 Git 空树基准失败: %w", emptyErr)
+func getStagedChangesFromTree(repoDir, baseTreeOID, treeOID string) ([]git.StagedChange, error) {
+	baseRef := strings.TrimSpace(baseTreeOID)
+	if baseRef == "" {
+		var err error
+		baseRef, err = resolveBaseTreeOID(repoDir)
+		if err != nil {
+			return nil, err
 		}
-		baseRef = strings.TrimSpace(string(emptyOut))
 	}
 
 	diffCmd := exec.Command("git", "diff-tree", "-r", "-M", "--no-commit-id", "--name-status", "-z", baseRef, treeOID)

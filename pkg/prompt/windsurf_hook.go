@@ -37,7 +37,7 @@ func decodeWindsurfBody(payload []byte) (windsurfEventBody, error) {
 
 	body := windsurfEventBody{
 		SessionID: firstMapString(raw, "trajectory_id", "session_id", "sessionId"),
-		TurnID:    firstMapString(raw, "turn_id", "turnId"),
+		TurnID:    firstMapString(raw, "execution_id", "executionId", "turn_id", "turnId"),
 		Prompt:    firstMapString(raw, "prompt", "user_prompt"),
 		Response:  firstMapString(raw, "response", "cascade_response"),
 		FilePath:  firstMapString(raw, "file_path", "filePath", "path"),
@@ -51,6 +51,9 @@ func decodeWindsurfBody(payload []byte) (windsurfEventBody, error) {
 	if info := firstMapObject(raw, "tool_info", "toolInfo"); info != nil {
 		if body.SessionID == "" {
 			body.SessionID = firstMapString(info, "trajectory_id", "session_id", "sessionId")
+		}
+		if body.TurnID == "" {
+			body.TurnID = firstMapString(info, "execution_id", "executionId", "turn_id", "turnId")
 		}
 		if body.Prompt == "" {
 			body.Prompt = firstMapString(info, "user_prompt", "prompt")

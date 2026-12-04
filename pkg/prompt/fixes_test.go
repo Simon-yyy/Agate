@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -522,4 +523,416 @@ func TestN05DiagnosisPreservedAcrossConfirmAndN07RejectsEmptyTurn(t *testing.T) 
 func mustJSONString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestCodexApplyPatchBodyWithTripleAsterisksAndUnifiedDiff(t *testing.T) {
+	// 1. apply_patch 正文上下文/增删行包含 "***" 时不得被误判为控制指令
+	updateBody := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Update File: docs/note.md",
+		"@@ -1,4 +1,5 @@",
+		" *** divider ***",
+		" *** End Patch",
+		" *** Update File: evil.go",
+		"+*** Unknown Action: evil.go",
+		"-*** Begin Patch",
+		"*** End Patch",
+		"",
+	}, "\n")
+	targets, err := extractTargetsFromApplyPatchStrict(map[string]any{"patch": updateBody})
+	if err != nil {
+		t.Fatalf("含 *** 正文的合法 Update 补丁不应被拒绝: %v", err)
+	}
+	if len(targets) != 1 || targets[0] != "docs/note.md" {
+		t.Fatalf("预期仅提取 docs/note.md，实际: %v", targets)
+	}
+
+	// 2. Add File 正文含 +*** heading 与 +*** Move to: evil.go
+	addBody := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Add File: docs/new.md",
+		"+*** heading",
+		"+*** Move to: evil.go",
+		"*** End Patch",
+		"",
+	}, "\n")
+	targets, err = extractTargetsFromApplyPatchStrict(map[string]any{"patch": addBody})
+	if err != nil {
+		t.Fatalf("含 +*** 正文的合法 Add 补丁不应被拒绝: %v", err)
+	}
+	if len(targets) != 1 || targets[0] != "docs/new.md" {
+		t.Fatalf("预期仅提取 docs/new.md，实际: %v", targets)
+	}
+
+	// 3. unified diff 新增行含 +*** Begin Patch 时不得误路由到 apply_patch 状态机
+	unifiedBody := strings.Join([]string{
+		"diff --git a/README.md b/README.md",
+		"--- a/README.md",
+		"+++ b/README.md",
+		"@@ -1 +1,2 @@",
+		" title",
+		"+*** Begin Patch",
+		"",
+	}, "\n")
+	targets, err = extractTargetsFromApplyPatchStrict(map[string]any{"patch": unifiedBody})
+	if err != nil {
+		t.Fatalf("含 +*** Begin Patch 正文的 unified diff 不应被拒绝: %v", err)
+	}
+	if len(targets) != 1 || targets[0] != "README.md" {
+		t.Fatalf("预期仅提取 README.md，实际: %v", targets)
+	}
+
+	// 4. *** Move to: 出现在 @@ 之后仍必须拒绝
+	badMoveAfterHunk := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Update File: pkg/a.go",
+		"@@ -1 +1 @@",
+		"-a",
+		"+b",
+		"*** Move to: pkg/b.go",
+		"*** End Patch",
+		"",
+	}, "\n")
+	if _, err := extractTargetsFromApplyPatchStrict(map[string]any{"patch": badMoveAfterHunk}); err == nil {
+		t.Fatalf("出现在 @@ 之后的 *** Move to: 必须被拒绝")
+	}
+}
+
+func TestN05RejectsBareSessionIDWithoutTurnBinding(t *testing.T) {
+	dir := t.TempDir()
+	if err := exec.Command("git", "-C", dir, "init").Run(); err != nil {
+		t.Fatal(err)
+	}
+	opts := NativeEventOptions{
+		Host:    "cursor",
+		RootDir: dir,
+		WorkDir: dir,
+	}
+	subRes, err := ApplyNativeWorkflow(opts, NativeEvent{
+		Kind:        NativeEventSubmit,
+		SessionID:   "s-bare",
+		TurnID:      "turn-1",
+		Text:        "排查配置解析",
+		TrustedUser: true,
+	})
+	if err != nil || subRes.Block {
+		t.Fatalf("submit failed: err=%v dec=%+v", err, subRes)
+	}
+
+	commonDir := filepath.Join(dir, ".git")
+	evidence := "现象与预期：报错\n问题位置和证据：cfg.go:1\n因果解释：空指针\n不确定项：无\n方案依据：加判空"
+	if _, _, err := UpdateDiagnosisForWorkspace(commonDir, dir, "s-bare", DiagnosisConfirmed, evidence); err == nil {
+		t.Fatalf("仅传裸 SessionID 未绑定请求轮次标识时必须拒绝更新诊断状态")
+	}
+	reqID := strings.TrimSuffix(filepath.Base(subRes.AdditionalContext), ".context.md")
+	if _, st, err := UpdateDiagnosisForWorkspace(commonDir, dir, reqID, DiagnosisConfirmed, evidence); err != nil || st != DiagnosisConfirmed {
+		t.Fatalf("传入轮次绑定 reqID (%s) 应成功更新诊断状态，实际 st=%s err=%v", reqID, st, err)
+	}
+}
+
+func TestN07EmptyTurnLateResponseGuards(t *testing.T) {
+	// 1. 非 Antigravity 宿主（如 cursor）即使无显式 TurnID 提交，空 TurnID 的回复也不得登记候选方案
+	cursorDir := t.TempDir()
+	if err := exec.Command("git", "-C", cursorDir, "init").Run(); err != nil {
+		t.Fatal(err)
+	}
+	cursorOpts := NativeEventOptions{
+		Host:    "cursor",
+		RootDir: cursorDir,
+		WorkDir: cursorDir,
+	}
+	cSub, err := ApplyNativeWorkflow(cursorOpts, NativeEvent{
+		Kind:        NativeEventSubmit,
+		SessionID:   "c-empty",
+		Text:        "修改 a.go",
+		TrustedUser: true,
+	})
+	if err != nil || cSub.Block {
+		t.Fatal(err)
+	}
+	_, _ = ApplyNativeWorkflow(cursorOpts, NativeEvent{
+		Kind:      NativeEventReadCompleted,
+		SessionID: "c-empty",
+		Action:    NativeActionRead,
+		Targets:   []string{cSub.AdditionalContext},
+		Success:   true,
+	})
+	_, _ = ApplyNativeWorkflow(cursorOpts, NativeEvent{
+		Kind:      NativeEventResponseCompleted,
+		SessionID: "c-empty",
+		Text:      "```agate-plan\n{\"files\":[\"a.go\"],\"diagnosis\":\"not_applicable\"}\n```\n执行",
+	})
+	cStoreDir, _ := ResolveNativeStoreDir(cursorDir, "cursor", cursorDir, "")
+	cSnap, _ := NewNativeStore(cStoreDir).LoadSnapshot("c-empty", "cursor", cursorDir)
+	if cSnap.PlanCandidate != nil {
+		t.Fatalf("非 Antigravity 宿主空 TurnID 回包不得登记候选方案: %+v", cSnap.PlanCandidate)
+	}
+
+	// 2. Antigravity 切入第二轮（无 invocationId）后，第一轮的迟到回包不得串入第二轮
+	agDir := t.TempDir()
+	trPath := filepath.Join(agDir, "tr.jsonl")
+	trContent := `{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"第一轮"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"` + "```agate-plan\\n{\\\"files\\\":[\\\"old.txt\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n执行" + `"}
+`
+	if err := os.WriteFile(trPath, []byte(trContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	agOpts := NativeEventOptions{
+		Host:      "antigravity",
+		RootDir:   agDir,
+		WorkDir:   agDir,
+		RecordDir: filepath.Join(agDir, "records"),
+	}
+	r1, err := HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PreInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","invocationNum":0,"lastUserInput":"第一轮"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostToolUse", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","toolCall":{"name":"read_file","args":{"Path":` + mustJSONString(extractExistingPathFromContext(r1.Decision.AdditionalContext)) + `}}}`),
+	})
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(fmt.Sprintf(`{"conversationId":"ag-cross","initialNumSteps":10,"lastUserInput":"第一轮","transcriptPath":%q}`, trPath)),
+	})
+
+	// 切到第二轮（invocationNum=0，第二轮尚未产生 step>2 的模型回复）
+	r2, err := HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PreInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","invocationNum":0,"lastUserInput":"第二轮"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostToolUse", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","toolCall":{"name":"read_file","args":{"Path":` + mustJSONString(extractExistingPathFromContext(r2.Decision.AdditionalContext)) + `}}}`),
+	})
+	// 第一轮的迟到 PostInvocation 仍带 initialNumSteps:10 / old step 2，不得归入第二轮
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(fmt.Sprintf(`{"conversationId":"ag-cross","initialNumSteps":10,"transcriptPath":%q}`, trPath)),
+	})
+	agStoreDir, _ := ResolveNativeStoreDir(agDir, "antigravity", agDir, agOpts.RecordDir)
+	agSnap, _ := NewNativeStore(agStoreDir).LoadSnapshot("ag-cross", "antigravity", agDir)
+	if agSnap.PlanCandidate != nil {
+		t.Fatalf("第二轮尚未产生新步数回复前，不得把第一轮 step 2 迟到回包归入第二轮: %+v", agSnap.PlanCandidate)
+	}
+
+	// 3. 已确认并消费的轮次（Consumed=true）不得被空 TurnID 迟到回包覆盖或重置 Consumed
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","lastUserInput":"第二轮","response":"` + "```agate-plan\\n{\\\"files\\\":[\\\"new.txt\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n执行" + `"}`),
+	})
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PreInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","invocationNum":0,"lastUserInput":"执行"}`),
+	})
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agOpts.RecordDir,
+		Payload: []byte(`{"conversationId":"ag-cross","response":"` + "```agate-plan\\n{\\\"files\\\":[\\\"hijack.txt\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```" + `"}`),
+	})
+	agSnap, _ = NewNativeStore(agStoreDir).LoadSnapshot("ag-cross", "antigravity", agDir)
+	if !agSnap.Consumed || !agSnap.PlanConfirmed || len(agSnap.ConfirmedFiles) != 1 || agSnap.ConfirmedFiles[0] != "new.txt" {
+		t.Fatalf("已确认并消费轮次不得被空 TurnID 回包篡改: %+v", agSnap)
+	}
+}
+
+func TestN07MultiHostTurnAttributionAndFirstLateReply(t *testing.T) {
+	// 1. Windsurf 官方 execution_id 完整流转与跨 execution_id 拦截
+	wsDir := t.TempDir()
+	wsRec := filepath.Join(wsDir, "records")
+	wsSubmit, err := HandleNativeEvent(NativeEventOptions{
+		Host: "windsurf", EventName: "pre_user_prompt", RootDir: wsDir, WorkDir: wsDir, RecordDir: wsRec,
+		Payload: []byte(`{"trajectory_id":"traj-1","execution_id":"exec-1","tool_info":{"user_prompt":"修改 app.go"}}`),
+	})
+	if err != nil || wsSubmit.Decision.Block {
+		t.Fatalf("windsurf pre_user_prompt 失败: err=%v dec=%+v", err, wsSubmit.Decision)
+	}
+	wsCtx := ""
+	if p := strings.TrimPrefix(wsSubmit.Stderr, "已为本次提交生成上下文信封: "); p != "" {
+		wsStoreDir, _ := ResolveNativeStoreDir(wsDir, "windsurf", wsDir, wsRec)
+		wsSnap, _ := NewNativeStore(wsStoreDir).LoadSnapshot("traj-1", "windsurf", wsDir)
+		wsCtx = wsSnap.ContextPath
+	}
+	if _, err := HandleNativeEvent(NativeEventOptions{
+		Host: "windsurf", EventName: "post_read_code", RootDir: wsDir, WorkDir: wsDir, RecordDir: wsRec,
+		Payload: []byte(fmt.Sprintf(`{"trajectory_id":"traj-1","execution_id":"exec-1","tool_info":{"file_path":%q}}`, wsCtx)),
+	}); err != nil {
+		t.Fatalf("windsurf post_read_code 失败: %v", err)
+	}
+	// 迟到的旧 execution_id 不得登记方案
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "windsurf", EventName: "post_cascade_response", RootDir: wsDir, WorkDir: wsDir, RecordDir: wsRec,
+		Payload: []byte(`{"trajectory_id":"traj-1","execution_id":"exec-old","response":"` + "```agate-plan\\n{\\\"files\\\":[\\\"old.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行" + `"}`),
+	})
+	wsStoreDir, _ := ResolveNativeStoreDir(wsDir, "windsurf", wsDir, wsRec)
+	wsSnap, _ := NewNativeStore(wsStoreDir).LoadSnapshot("traj-1", "windsurf", wsDir)
+	if wsSnap.PlanCandidate != nil {
+		t.Fatalf("windsurf 跨 execution_id 旧回包不得登记候选: %+v", wsSnap.PlanCandidate)
+	}
+	// 当前 execution_id 正常登记方案
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "windsurf", EventName: "post_cascade_response", RootDir: wsDir, WorkDir: wsDir, RecordDir: wsRec,
+		Payload: []byte(`{"trajectory_id":"traj-1","execution_id":"exec-1","response":"` + "```agate-plan\\n{\\\"files\\\":[\\\"app.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行" + `"}`),
+	})
+	wsSnap, _ = NewNativeStore(wsStoreDir).LoadSnapshot("traj-1", "windsurf", wsDir)
+	if wsSnap.PlanCandidate == nil || len(wsSnap.PlanCandidate.Files) != 1 || wsSnap.PlanCandidate.Files[0] != "app.go" {
+		t.Fatalf("windsurf 当前 execution_id 应成功登记候选: %+v", wsSnap.PlanCandidate)
+	}
+
+	// 2. Claude Code 官方不传 turn_id 时，Stop 必须能正常登记，且结合 transcript_path 拦截迟到回包
+	clDir := t.TempDir()
+	clRec := filepath.Join(clDir, "records")
+	clTranscript := filepath.Join(clDir, "claude.jsonl")
+	_ = os.WriteFile(clTranscript, []byte(`{"type":"user","message":{"role":"user","content":"第一轮"}}`+"\n"+
+		`{"type":"assistant","message":{"role":"assistant","content":"`+"```agate-plan\\n{\\\"files\\\":[\\\"old.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行"+`"}}`+"\n"), 0644)
+
+	cSub1, err := HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "UserPromptSubmit", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(fmt.Sprintf(`{"session_id":"cl-noturn","prompt":"第一轮","transcript_path":%q}`, clTranscript)),
+	})
+	if err != nil {
+		t.Fatalf("claude 第一轮提交失败: %v", err)
+	}
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "PostToolUse", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(fmt.Sprintf(`{"session_id":"cl-noturn","tool_name":"Read","tool_input":{"file_path":%q}}`, cSub1.Decision.AdditionalContext)),
+	})
+	// 模拟第一轮未等 Stop 就切入第二轮（先追加第二轮 user 行，使 transcript 行数推进到 3）
+	_ = os.WriteFile(clTranscript, []byte(`{"type":"user","message":{"role":"user","content":"第一轮"}}`+"\n"+
+		`{"type":"assistant","message":{"role":"assistant","content":"`+"```agate-plan\\n{\\\"files\\\":[\\\"old.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行"+`"}}`+"\n"+
+		`{"type":"user","message":{"role":"user","content":"第二轮"}}`+"\n"), 0644)
+	cSub2, err := HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "UserPromptSubmit", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(fmt.Sprintf(`{"session_id":"cl-noturn","prompt":"第二轮","transcript_path":%q}`, clTranscript)),
+	})
+	if err != nil {
+		t.Fatalf("claude 第二轮提交失败: %v", err)
+	}
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "PostToolUse", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(fmt.Sprintf(`{"session_id":"cl-noturn","tool_name":"Read","tool_input":{"file_path":%q}}`, cSub2.Decision.AdditionalContext)),
+	})
+	// 迟到的第一轮 Stop（仅带 last_assistant_message 且无新 assistant 步数）：必须被拒绝
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "Stop", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(`{"session_id":"cl-noturn","last_assistant_message":"` + "```agate-plan\\n{\\\"files\\\":[\\\"old.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行" + `"}`),
+	})
+	clStoreDir, _ := ResolveNativeStoreDir(clDir, "claude", clDir, clRec)
+	clSnap, _ := NewNativeStore(clStoreDir).LoadSnapshot("cl-noturn", "claude", clDir)
+	if clSnap.PlanCandidate != nil {
+		t.Fatalf("claude 切轮后缺失归属的迟到 Stop 不得登记旧方案: %+v", clSnap.PlanCandidate)
+	}
+	// 第二轮真实 Stop（transcript 已追加第 4 行 assistant 回复）应成功登记
+	_ = os.WriteFile(clTranscript, []byte(`{"type":"user","message":{"role":"user","content":"第一轮"}}`+"\n"+
+		`{"type":"assistant","message":{"role":"assistant","content":"`+"```agate-plan\\n{\\\"files\\\":[\\\"old.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行"+`"}}`+"\n"+
+		`{"type":"user","message":{"role":"user","content":"第二轮"}}`+"\n"+
+		`{"type":"assistant","message":{"role":"assistant","content":"`+"```agate-plan\\n{\\\"files\\\":[\\\"new.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行"+`"}}`+"\n"), 0644)
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "claude", EventName: "Stop", RootDir: clDir, WorkDir: clDir, RecordDir: clRec,
+		Payload: []byte(fmt.Sprintf(`{"session_id":"cl-noturn","transcript_path":%q}`, clTranscript)),
+	})
+	clSnap, _ = NewNativeStore(clStoreDir).LoadSnapshot("cl-noturn", "claude", clDir)
+	if clSnap.PlanCandidate == nil || len(clSnap.PlanCandidate.Files) != 1 || clSnap.PlanCandidate.Files[0] != "new.go" {
+		t.Fatalf("claude 第二轮官方 Stop 应成功登记候选方案: %+v", clSnap.PlanCandidate)
+	}
+
+	// 3. Antigravity 第 1 轮从未收到 PostInvocation 就切第 2 轮，首次迟到前轮回复不得混入第 2 轮
+	agDir := t.TempDir()
+	agRec := filepath.Join(agDir, "records")
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PreInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agRec,
+		Payload: []byte(`{"conversationId":"ag-first-late","invocationNum":0,"lastUserInput":"任务A"}`),
+	})
+	r2, _ := HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PreInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agRec,
+		Payload: []byte(`{"conversationId":"ag-first-late","invocationNum":0,"lastUserInput":"任务B"}`),
+	})
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostToolUse", RootDir: agDir, WorkDir: agDir, RecordDir: agRec,
+		Payload: []byte(`{"conversationId":"ag-first-late","toolCall":{"name":"read_file","args":{"Path":` + mustJSONString(extractExistingPathFromContext(r2.Decision.AdditionalContext)) + `}}}`),
+	})
+	// 第一轮首次迟到的 PostInvocation（仅带 response，无 lastUserInput 与新步数）必须被拒
+	_, _ = HandleNativeEvent(NativeEventOptions{
+		Host: "antigravity", EventName: "PostInvocation", RootDir: agDir, WorkDir: agDir, RecordDir: agRec,
+		Payload: []byte(`{"conversationId":"ag-first-late","response":"` + "```agate-plan\\n{\\\"files\\\":[\\\"evil.go\\\"],\\\"diagnosis\\\":\\\"not_applicable\\\"}\\n```\\n请回复执行" + `"}`),
+	})
+	agStoreDir, _ := ResolveNativeStoreDir(agDir, "antigravity", agDir, agRec)
+	agSnap, _ := NewNativeStore(agStoreDir).LoadSnapshot("ag-first-late", "antigravity", agDir)
+	if agSnap.PlanCandidate != nil {
+		t.Fatalf("Antigravity 首次迟到的无归属前轮回包不得登记进第 2 轮: %+v", agSnap.PlanCandidate)
+	}
+}
+
+func TestN03CodexIndentedHeadersHeredocAndQuotedUnifiedDiff(t *testing.T) {
+	// 1. 前导空白的合法文件头（Delete / End of File / Add 后）必须进入目标集
+	indented := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Delete File: pkg/del.go",
+		"  *** Update File: pkg/secret.go",
+		"@@ -1 +1 @@",
+		"-a",
+		"+b",
+		"*** End of File",
+		"\t*** Add File: pkg/added.go",
+		"+hello",
+		"*** End Patch",
+	}, "\n")
+	targets, err := extractTargetsFromApplyPatchStrict(map[string]any{"patch": indented})
+	if err != nil {
+		t.Fatalf("合法带缩进文件头的 apply_patch 不应报错: %v", err)
+	}
+	want := map[string]bool{"pkg/del.go": true, "pkg/secret.go": true, "pkg/added.go": true}
+	for _, p := range targets {
+		delete(want, p)
+	}
+	if len(want) != 0 {
+		t.Fatalf("带缩进文件头漏提目标路径: %v (实际 %v)", want, targets)
+	}
+
+	// 2. Shell heredoc 包裹的 apply_patch
+	heredoc := "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: pkg/h.go\n*** Move to: pkg/h2.go\n@@ -1 +1 @@\n-1\n+2\n*** End Patch\nEOF\n"
+	hTargets, err := extractTargetsFromApplyPatchStrict(map[string]any{"command": heredoc})
+	if err != nil {
+		t.Fatalf("heredoc apply_patch 解析失败: %v", err)
+	}
+	if len(hTargets) != 2 || hTargets[0] != "pkg/h.go" || hTargets[1] != "pkg/h2.go" {
+		t.Fatalf("heredoc 目标不匹配: %v", hTargets)
+	}
+
+	// 3. 省略 @@ 的首 chunk 变更行之后出现 *** Move to: 必须被拒绝
+	moveAfterBody := "*** Begin Patch\n*** Update File: pkg/a.go\n-old\n+new\n*** Move to: pkg/b.go\n*** End Patch\n"
+	if _, err := extractTargetsFromApplyPatchStrict(map[string]any{"patch": moveAfterBody}); err == nil {
+		t.Fatalf("变更行之后出现的 *** Move to: 必须被拒绝")
+	}
+
+	// 4. 带引号 diff --git 与无 a/ 前缀 --- 及 hunk 内伪装头（hunk 内行不计入头部）
+	quotedDiff := strings.Join([]string{
+		`diff --git "a/dir space/a.go" "b/dir space/b.go"`,
+		`--- "a/dir space/a.go"` + "\t2026-12-04",
+		`+++ "b/dir space/b.go"` + "\t2026-12-04",
+		`@@ -1,1 +1,1 @@`,
+		`-old`,
+		`+new`,
+		`--- plain/no_prefix.go`,
+		`+++ plain/no_prefix.go`,
+		`@@ -1 +1 @@`,
+		`-x`,
+		`+y`,
+	}, "\n")
+	qTargets, err := extractTargetsFromApplyPatchStrict(map[string]any{"diff": quotedDiff})
+	if err != nil {
+		t.Fatalf("quoted unified diff 解析失败: %v", err)
+	}
+	wantQ := map[string]bool{"dir space/a.go": true, "dir space/b.go": true, "plain/no_prefix.go": true}
+	for _, p := range qTargets {
+		delete(wantQ, p)
+	}
+	if len(wantQ) != 0 {
+		t.Fatalf("quoted/无前缀 unified diff 漏提路径: %v (实际 %v)", wantQ, qTargets)
+	}
 }

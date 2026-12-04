@@ -64,14 +64,14 @@
 
 - [cmd/root.go](cmd/root.go)：CLI 根命令定义、版本号与全局通用配置。
 - [cmd/init.go](cmd/init.go)：`agate init` 编排入口，先预览并校验规则计划，再装配受管入口、双地图、协同资产。目录还不是 Git 仓库时执行 `git init`，然后写入私有排除和 Git 本地门禁。家目录、文件系统根目录和 `--no-git` 不建仓库。
-- [cmd/verify.go](cmd/verify.go)：`agate verify` 自检引擎，执行 Phase 0 安全红线审计、暂存区/指定提交（`--commit`）隔离快照测试套件调度（`verify.cmd`/`verify.sh` 仅认 `[SKIP:NO_TOOLCHAIN]` + 退出码 `3` 为工具链缺失跳过）及 `.verify_streak` 并发互斥锁保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试）。
-- [cmd/ci.go](cmd/ci.go)：`agate ci verify` 远程门禁入口，固定启用严格校验、可分享脱敏模式与基于基线提交范围（`--base`/`--head` 或 CI 环境变量）的 HTML 物证报告。
+- [cmd/verify.go](cmd/verify.go)：`agate verify` 自检引擎，执行 Phase 0 安全红线审计、暂存区/指定提交（`--commit`）隔离快照测试套件调度（`verify.cmd`/`verify.sh` 仅认 `[SKIP:NO_TOOLCHAIN]` + 退出码 `3` 为工具链缺失跳过；`--staged` 先冻结 `HEAD^{tree}`/`empty-tree` 与暂存区树 OID 保证审计、测试、报告同源；`--commit` 绑定不可变 40 位提交 SHA，防止分支推进漂移）、`.verify_streak` 并发互斥锁保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试），以及 `--resume-after-break` 在未执行完整静态+动态自检或空暂存时保持熔断并失败退出。
+- [cmd/ci.go](cmd/ci.go)：`agate ci verify` 远程门禁入口，固定启用严格校验、可分享脱敏模式与基于基线提交范围的 HTML 物证报告；优先采用不可变 PR 基线 SHA（`GITHUB_PR_BASE_SHA` / `GITHUB_EVENT_PATH` / 合并提交首父提交 `head^1`），目标 `head` 存在时始终通过 `--commit <head>` 隔离校验，且当显式参数或 CI 环境变量指定了不可解析的目标提交时直接硬阻断（拒绝回退当前工作树）。
 - [cmd/scan.go](cmd/scan.go)：`agate scan` 静态技术栈嗅探器与端口提取器（支持行内注释剥离与单文件多端口提取），支持双地图回填。
 - [cmd/isolate.go](cmd/isolate.go)：`agate isolate` 命令行入口，独立触发 Git 隔离治理。
 - [cmd/hook.go](cmd/hook.go)：`agate hook` 命令行入口，管理本地 Git 门禁挂载状态，并提供 `hook native status/rollback` 查看或回退宿主原生 Hook 条目。
 - [cmd/export.go](cmd/export.go)：`agate export` 命令行入口，导出自包含单文件 HTML 审查报告。
 - [cmd/view.go](cmd/view.go)：`agate view` 命令行入口，在浏览器中打开最新生成的审查报告。
-- [cmd/task.go](cmd/task.go)：`agate task` 命令行入口，跨 Agent 与多角色（`dev`/`test`/`ops`）任务认领、状态机流转、交接与唤醒接棒（统一前置校验配置文件合法性与非空白 `--agent` 参数，`handover` 与 `done` 联动 `guard.strict` 配置、Phase 0 静态审计与两振熔断）。
+- [cmd/task.go](cmd/task.go)：`agate task` 命令行入口，跨 Agent 与多角色（`dev`/`test`/`ops`）任务认领、状态机流转、交接与唤醒接棒（统一前置校验配置文件合法性与非空白 `--agent` 参数，`handover` 与 `done` 联动 `guard.strict`、Phase 0 静态审计与两振熔断，且仅在非 `--skip-verify` 且动态测试实际执行通过后才清零熔断计数；`task done` 按 `verify_mode` 区分 `reverified`/`reused`/`static_only`/`skipped` 终态输出口径）。
 - [cmd/profile.go](cmd/profile.go)：`agate profile` 命令行入口，列出与注册内置/自定义 AI 工具档案（支持项目级、本机私有与个人全局三层配置落盘）。
 - [cmd/workspace.go](cmd/workspace.go)：`agate workspace` 命令行入口，预览、生成、恢复或直接启动按工具隔离的 `.code-workspace` 独立视图窗口（支持逗号分隔 `-t` 目标列表与空白参数前置拦截）。
 - [cmd/detect.go](cmd/detect.go)：`agate detect` 命令行入口，只读诊断当前宿主编辑器（Editor）、执行 Agent（Runner）、白名单路径与网络传输环境指纹（支持 `--explain` 脱敏详细证据链及 `--json` 机器格式输出）。
@@ -88,8 +88,8 @@
 ### 3. Git 治理与安全门禁 (`pkg/git/`)
 
 - [pkg/git/exclude.go](pkg/git/exclude.go)：基于 `.git/info/exclude` 的私有状态隐形隔离治理（内置 18 项默认隐形隔离清单，含 `.agate/config.local.toml`），支持 Git Worktree 动态寻径、规则幂等去重与原子写入。
-- [pkg/git/hook.go](pkg/git/hook.go)：管理本地 `pre-commit`（提纯自检）与 `pre-push`（防偷跑硬阻断，覆盖全量 Agent 与 CI 环境指纹及大小写无关的 `AGATE_SESSION_CONTEXT` 会话身份拦截，并读取 stdin 待推送引用列表逐提交调用 `agate verify --commit <oid>` 绑定快照）双物理钩子；安装时记录 `.agate_hooks_meta.json` 并通过 `.agate.bak` 与代理脚本链式保留既有第三方 Hook，卸载按元数据精准恢复原配置，且支持相对 `core.hooksPath` 跨子目录状态解析。
-- [pkg/git/diff.go](pkg/git/diff.go)：提取分支（兼容尚无 Commit 的 Unborn HEAD 空仓库回退）、Commit 元数据与 UTF-8 路径 Diff 差异行流（提供 `GetGitDiffRange(base, head)` 用于 CI 基线范围对比，Git 采集失败显式返回错误不再混同为空差异）。
+- [pkg/git/hook.go](pkg/git/hook.go)：管理本地 `pre-commit`（提纯自检）与 `pre-push`（防偷跑硬阻断，覆盖全量 Agent 与 CI 环境指纹及大小写无关的 `AGATE_SESSION_CONTEXT` 会话身份拦截，并读取 stdin 待推送引用列表按目标远端 `refs/remotes/<remote>/*` 枚举增量提交逐提交调用 `agate verify --commit <oid>` 绑定快照，历史枚举 `rev-list` 失败即阻断绝不退化为仅验尖端）双物理钩子；安装时记录 `.agate_hooks_meta.json` 并通过 `.agate.bak` 与代理脚本链式保留既有第三方 Hook，卸载先校验目标 Hook 仍为 Agate 托管（不覆盖用户后来更新的自定义 Hook 并保留 `.agate.bak`）、且仅在备份恢复成功后才恢复或撤销 `core.hooksPath`，支持相对 `core.hooksPath` 跨子目录状态解析。
+- [pkg/git/diff.go](pkg/git/diff.go)：提取分支（兼容尚无 Commit 的 Unborn HEAD 空仓库回退）、Commit 元数据与 UTF-8 路径 Diff 差异行流（提供 `GetGitDiffRange(base, head)` 用于 CI 基线范围对比与 `GetGitDiffBetweenTrees(baseTreeOID, targetTreeOID)` 用于冻结暂存双树对比，Git 采集失败显式返回错误不再混同为空差异）。
 - [pkg/git/repo.go](pkg/git/repo.go)：无仓库工程自动执行 `git init` 与物理路径解析（`EnsureRepository` / `AutoGitInitBlockReason` / `ResolvePhysicalDir`），穿透符号链接与目录联接，并拒绝在家目录或文件系统根目录建库。
 
 ### 4. 代码洁癖与安全审计 (`pkg/guard/`)
@@ -106,13 +106,13 @@
 ### 5. 跨 Agent 任务接力与防撞车锁 (`pkg/relay/`)
 
 - [pkg/relay/manifest.go](pkg/relay/manifest.go)：`TASK.md` 双模解析器（YAML Frontmatter 元数据含 `current_role`、`next_role` 多角色字段与 `snapshot_digest`、`receipt_digest`、`verify_mode`、`revision` 字段 + 接力四要素 Markdown 正文）。
-- [pkg/relay/lock.go](pkg/relay/lock.go)：`.ai-memory/locks/task.lock` 租约互斥锁（含 `role` 角色标识与 `session_id` 同工具多窗口会话隔离）与 `.transition` 过渡守护锁（覆盖加锁、释放锁及过期过渡锁原子重命名回收），防止多 Agent / 多会话并发修改踩脚。
+- [pkg/relay/lock.go](pkg/relay/lock.go)：`.ai-memory/locks/task.lock` 租约互斥锁（含 `role` 角色标识与 `session_id` 同工具多窗口会话隔离，锁带有非空 `session_id` 时严格拒绝空会话调用方除非 `--force`）与 `.transition` 过渡守护锁（覆盖加锁、释放锁及过期过渡锁原子重命名回收），防止多 Agent / 多会话并发修改踩脚。
 - [pkg/relay/lock_os_windows.go](pkg/relay/lock_os_windows.go) / [pkg/relay/lock_os_unix.go](pkg/relay/lock_os_unix.go)：跨进程 OS 级文件互斥锁（`acquireOSFileMutex`：Windows `LockFileEx` / Unix `Flock`），保护 `task.lock.transition` 的原子创建与令牌核验清理。
-- [pkg/relay/relay.go](pkg/relay/relay.go)：认领（Claim，生成 `.ai-memory/sessions/active-role.md` 独立会话角色边界卡）、只读预检前置（`PreflightHandoverBaseline`/`PreflightDoneBaseline`，先校验锁/角色/状态再执行动态自检）、事务化基线比对与失败回滚、安全自检交接（Handover，`ComputeWorkspaceDigest` 纳入 `vendor/` 目录并自动绑定代码快照摘要与角色交接方向）、唤醒接棒（Resume，含指定 `next_agent`、`next_role` 核验与 `test`/`ops` 角色级代码快照过期阻断告警）与终态交付（Done，`ops` 角色复用物证时强制核验 HTML SHA-256 与 `<meta name="agate-evidence">` 绑定）编排总控。
+- [pkg/relay/relay.go](pkg/relay/relay.go)：认领（Claim，生成 `.ai-memory/sessions/active-role.md` 独立会话角色边界卡，非 `--force` 在 `HANDOVER_READY`/`BLOCKED` 状态与 Resume 共用 `validateHandoffTarget` 核验 `next_agent`/`next_role`）、只读预检前置（`PreflightHandoverBaseline`/`PreflightDoneBaseline`，先校验锁/角色/状态再执行动态自检）、事务化基线比对与失败回滚（先在锁外写 `.pending-review-*.html`，锁内提交角色卡、看板与释放锁后再原子重命名为正式 `review-*.html`，任一步失败全量回滚并通过 `errors.Join` 透传 `removeReportFile` 清理错误）、安全自检交接（Handover，`ComputeWorkspaceDigest` 通过 `git --no-optional-locks ls-files --stage -z` 免疫 `git status` 索引 stat 刷新假漂移，完整纳入 `vendor/`、`node_modules/` 与防环路符号链接真实目标文件内容并自动绑定角色交接方向）、唤醒接棒（Resume，含指定 `next_agent`、`next_role` 核验与 `test`/`ops` 角色级代码快照过期阻断告警）与终态交付（Done，`ops` 角色复用物证时强制核验 HTML SHA-256 与 `<meta name="agate-evidence">` 绑定）编排总控。
 
 ### 6. 审查报告与物证导出 (`pkg/reporter/`)
 
-- [pkg/reporter/report.go](pkg/reporter/report.go)：汇聚任务、已脱敏审计结果与四态检查结论（`passed`/`failed`/`blocked`/`skipped`，区分“未执行动态测试”与“动态测试未通过”），支持 `Shareable` 可分享脱敏模式（敏感文件 Diff 脱敏、限制私密看板与超长日志）、`DiffSource`/`DiffError` 显式区分采集失败与空差异，并在编译的自包含 HTML 报告中注入 `<meta name="agate-evidence">` 结构化摘要绑定。
+- [pkg/reporter/report.go](pkg/reporter/report.go)：汇聚任务、已脱敏审计结果与四态检查结论（`passed`/`failed`/`blocked`/`skipped`，区分“未执行动态测试”与“动态测试未通过”），支持 `StagedBaseTreeOID` 冻结暂存双树 Diff、`Shareable` 可分享脱敏模式（敏感文件 Diff 脱敏、限制私密看板与超长日志）、`DiffSource`/`DiffError` 显式区分 Git 采集报错与非 Git 环境（Git 仓库内 Diff 采集失败强制输出 `FAIL`，非 Git 缺失 Diff 或存在跳过检查输出 `PARTIAL`，均禁止输出 `PASS`），并在编译的自包含 HTML 报告中注入 `<meta name="agate-evidence">` 结构化摘要绑定。
 - [pkg/reporter/browser.go](pkg/reporter/browser.go)：跨平台浏览器安全打开实现（Windows 采用 `rundll32 url.dll,FileProtocolHandler` 免 Shell 注入启动并异步回收子进程句柄）。
 
 ### 7. 底层脚手架与跨平台工具 (`pkg/harness/`)
@@ -158,12 +158,12 @@
 - [pkg/prompt/cursor_hook.go](pkg/prompt/cursor_hook.go)：处理 Cursor 的提交、工具调用和回复事件，串联上下文交付、方案登记与原生文件写入授权。统一流程与旧的 `HandleCursorEvent` `preToolUse` 都要求会话标识；没有 `conversation_id` 时 Read、Shell、MCP 和文件编辑一律拒绝，理由为「缺少会话标识，拒绝工具调用」。事件顺序和判定条件见 [Cursor 原生 Hook 契约](contexts/context.md#cursor-原生-hook)。
 - [pkg/prompt/native_hook.go](pkg/prompt/native_hook.go)：定义统一原生事件模型（`NativeEvent`）、统一判定决策（`NativeDecision`）、分宿主编解码协议适配器接口（`NativeAdapter`）与分发注册表。
 - [pkg/prompt/native_workflow.go](pkg/prompt/native_workflow.go)：跨宿主生命周期状态流转与写入前拦截判定引擎（`ApplyNativeWorkflow`）。原生 Hook 只门禁结构化文件编辑：上下文已读、诊断状态、用户显式「执行」、轮次和目标路径。其余工具在会话有效后直接放行，不看命令文本、不看诊断。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。规则见 [多宿主统一 Native Hook 契约](contexts/context.md#多宿主统一-native-hook-契约)。
-- [pkg/prompt/native_store.go](pkg/prompt/native_store.go)：基于 Git worktree 隔离的会话快照持久化与并发互斥锁（存储于 `.git/agate/requests/v2/<host>/<workspace-hash>/`），并提供 `UpdateDiagnosisForWorkspace` 同步更新 `v2` 快照诊断状态。
+- [pkg/prompt/native_store.go](pkg/prompt/native_store.go)：基于 Git worktree 隔离的会话快照持久化与并发互斥锁（存储于 `.git/agate/requests/v2/<host>/<workspace-hash>/`），记录 `TurnSeq`、`PrevUserInput` 与步界下限 `MinResponseStep` 以防范空 `TurnID` 场景下的跨轮迟到响应串轮，并提供 `UpdateDiagnosisForWorkspace` 同步更新 `v2` 快照诊断状态。
 - [pkg/prompt/native_store_lock_windows.go](pkg/prompt/native_store_lock_windows.go) / [pkg/prompt/native_store_lock_unix.go](pkg/prompt/native_store_lock_unix.go)：跨进程会话文件互斥锁（Windows `LockFileEx` / Unix `Flock`），保障多进程并发更新会话快照安全。
-- [pkg/prompt/antigravity_hook.go](pkg/prompt/antigravity_hook.go)：Antigravity IDE 原生 Hook 适配器，适配 `.agents/hooks.json`（`PreInvocation`, `PostToolUse`, `PostInvocation`, `PreToolUse`, `Stop`）与 `{"decision":"deny","reason":"..."}` 输出契约；将 `replace_file_content` / `multi_replace_file_content` 纳入结构化文件编辑门禁。`PostInvocation` 无 `response` 时结合 `USER_INPUT` 轮次下界与 `lastUserInput` 回读 `transcriptPath` 中不超出 `initialNumSteps` 的最后一条 `PLANNER_RESPONSE`，防止跨轮串状态；确认轮缺少 TurnID 时绑定当前 `ActiveTurnID`。事件与实机边界见 [Antigravity IDE 原生 Hook](contexts/context.md#antigravity-ide-原生-hook)。
-- [pkg/prompt/claude_hook.go](pkg/prompt/claude_hook.go)：Claude Code 原生 Hook 适配器，适配 `.claude/settings.json` 与 `hookSpecificOutput` 阻断契约。
-- [pkg/prompt/codex_hook.go](pkg/prompt/codex_hook.go)：Codex 原生 Hook 适配器，采用 `extractTargetsFromApplyPatchStrict` 对 `apply_patch` 执行严格解析（遇到畸形补丁或路径解析失败时直接阻断）并执行预写门禁。
-- [pkg/prompt/windsurf_hook.go](pkg/prompt/windsurf_hook.go)：Windsurf Cascade 原生 Hook 适配器，适配 `pre_write_code` 并在拒绝时以退出码 2 与 stderr 阻断。
+- [pkg/prompt/antigravity_hook.go](pkg/prompt/antigravity_hook.go)：Antigravity IDE 原生 Hook 适配器，适配 `.agents/hooks.json`（`PreInvocation`, `PostToolUse`, `PostInvocation`, `PreToolUse`, `Stop`）与 `{"decision":"deny","reason":"..."}` 输出契约；将 `replace_file_content` / `multi_replace_file_content` 纳入结构化文件编辑门禁。`PreInvocation` 采样步界下限，`PostInvocation` 无 `response` 时结合 `USER_INPUT` 轮次下界与 `lastUserInput` 回读 `transcriptPath` 中不超出 `initialNumSteps` 的最后一条 `PLANNER_RESPONSE`，防止跨轮串状态；确认轮缺少 TurnID 时绑定当前 `ActiveTurnID`。事件与实机边界见 [Antigravity IDE 原生 Hook](contexts/context.md#antigravity-ide-原生-hook)。
+- [pkg/prompt/claude_hook.go](pkg/prompt/claude_hook.go)：Claude Code 原生 Hook 适配器，适配 `.claude/settings.json` 与 `hookSpecificOutput` 阻断契约；支持解析 `transcript_path` JSONL 步界与用户输入内容以支撑无 `TurnID` 场景轮次归属与迟到响应隔离。
+- [pkg/prompt/codex_hook.go](pkg/prompt/codex_hook.go)：Codex 原生 Hook 适配器，采用 `extractTargetsFromApplyPatchStrict`（支持 heredoc 解包、显式状态机识别缩进补丁头并忽略正文 ` `/`+`/`-` 行，以及带引号 `diff --git`/时间戳/无前缀 unified diff 路径提取）对 `apply_patch` 执行严格解析（遇到畸形补丁或路径解析失败时直接阻断）并执行预写门禁。
+- [pkg/prompt/windsurf_hook.go](pkg/prompt/windsurf_hook.go)：Windsurf Cascade 原生 Hook 适配器，提取 `execution_id`/`executionId`/`turn_id`/`turnId` 绑定执行轮次，适配 `pre_write_code` 并在拒绝时以退出码 2 与 stderr 阻断。
 - [pkg/prompt/workflow.go](pkg/prompt/workflow.go)：请求状态机、会话活跃指针持久化与诊断连续性校验引擎（`RequestState` 原子落盘、`ValidateDiagnosisOutput` 拦截“有 Plan 无原因说明”与“待验证假设伪装已确认结论”、`UpdateDiagnosisState` 受校验状态流转及 `ReuseAllowed` 跨指令/跨工作区复用拦截）。
 
 ### 13. 可选语义决策适配层（规划）

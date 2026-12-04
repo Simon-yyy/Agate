@@ -32,6 +32,13 @@ func TestExportCmdBasic(t *testing.T) {
 			if err != nil || !strings.Contains(string(content), "<!DOCTYPE html>") {
 				t.Errorf("审查报告内容异常或缺少 DOCTYPE")
 			}
+			htmlStr := string(content)
+			if !strings.Contains(htmlStr, "未执行动态测试") || !strings.Contains(htmlStr, "PARTIAL") {
+				t.Errorf("纯静态 export 报告应标记 PARTIAL 并显示未执行动态测试")
+			}
+			if strings.Contains(htmlStr, "PASS 准予交付") {
+				t.Errorf("未执行动态测试的 export 报告不得显示 PASS 准予交付")
+			}
 			break
 		}
 	}

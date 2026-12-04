@@ -1,9 +1,11 @@
 package git
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -306,14 +308,39 @@ func TestHookG02PreCommitOrderAndG03LegacyUpgrade(t *testing.T) {
 	}
 }
 
-func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
+func resolveTestBashPath(t *testing.T) string {
+	t.Helper()
 	bashPath, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("当前环境未安装 Bash，跳过 pre-push shell 集成测试")
 	}
+	if runtime.GOOS == "windows" {
+		clean := filepath.Clean(bashPath)
+		if strings.EqualFold(filepath.Base(clean), "bash.exe") && strings.EqualFold(filepath.Base(filepath.Dir(clean)), "bin") {
+			usrBash := filepath.Join(filepath.Dir(filepath.Dir(clean)), "usr", "bin", "bash.exe")
+			if info, sErr := os.Stat(usrBash); sErr == nil && !info.IsDir() {
+				bashPath = usrBash
+			}
+		}
+	}
 	if err := exec.Command(bashPath, "-c", "exit 0").Run(); err != nil {
 		t.Skipf("当前环境无法执行 Bash: %v", err)
 	}
+	return bashPath
+}
+
+func runPrePushWithStubBin(bashPath, binDir, workDir, prePushPath string, env []string, stdin string, hookArgs ...string) ([]byte, error) {
+	wrapper := `stub_dir="$1"; if command -v cygpath >/dev/null 2>&1; then stub_dir="$(cygpath -u "$stub_dir")"; fi; export PATH="$stub_dir:$PATH"; shift; exec "$BASH" "$@"`
+	args := append([]string{"-c", wrapper, "_", binDir, prePushPath}, hookArgs...)
+	cmd := exec.Command(bashPath, args...)
+	cmd.Dir = workDir
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(stdin)
+	return cmd.CombinedOutput()
+}
+
+func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
+	bashPath := resolveTestBashPath(t)
 
 	dir := setupIsolatedGitRepo(t)
 	origWd, _ := os.Getwd()
@@ -382,21 +409,13 @@ func TestPrePushG01IntermediateCommitsAndNoOpPush(t *testing.T) {
 	}
 
 	// Case 1: 管道空引用列表（已授权无更新推送）必须正常退出 0
-	noopCmd := exec.Command(bashPath, prePushPath, "origin", "https://example.invalid/repo.git")
-	noopCmd.Dir = dir
-	noopCmd.Env = buildEnv()
-	noopCmd.Stdin = strings.NewReader("")
-	if out, nErr := noopCmd.CombinedOutput(); nErr != nil {
+	if out, nErr := runPrePushWithStubBin(bashPath, binDir, dir, prePushPath, buildEnv(), "", "origin", "https://example.invalid/repo.git"); nErr != nil {
 		t.Fatalf("已授权的无更新空引用推送应退出 0，实际 err=%v out=%s", nErr, out)
 	}
 
 	// Case 2: 推送包含中间脏提交 c1 与干净尖端提交 c2，必须对 c1 执行 verify --commit 并拦截
 	pushLine := "refs/heads/main " + c2 + " refs/heads/main 0000000000000000000000000000000000000000\n"
-	pushCmd := exec.Command(bashPath, prePushPath, "origin", "https://example.invalid/repo.git")
-	pushCmd.Dir = dir
-	pushCmd.Env = buildEnv()
-	pushCmd.Stdin = strings.NewReader(pushLine)
-	if out, pErr := pushCmd.CombinedOutput(); pErr == nil {
+	if out, pErr := runPrePushWithStubBin(bashPath, binDir, dir, prePushPath, buildEnv(), pushLine, "origin", "https://example.invalid/repo.git"); pErr == nil {
 		t.Fatalf("中间历史包含脏提交 c1 时 pre-push 必须拦截，实际放行: %s", out)
 	}
 	calls, _ := os.ReadFile(logFile)
@@ -438,5 +457,301 @@ func TestG09LinkedWorktreeHookStatusConsistency(t *testing.T) {
 	}
 	if !st.IsGitRepo || !st.PreCommitExists || !st.PreCommitAgate || !st.PrePushExists || !st.PrePushAgate {
 		t.Fatalf("linked worktree 应一致识别主仓挂载的 Agate Hook: %+v", st)
+	}
+}
+
+func TestPrePushG01RevListFailureBlocksInsteadOfTipFallback(t *testing.T) {
+	bashPath := resolveTestBashPath(t)
+	realGitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("当前环境未安装 Git")
+	}
+
+	dir := setupIsolatedGitRepo(t)
+	origWd, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(origWd)
+
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("const v1 = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "add", "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("git add c1 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "commit", "-m", "c1").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c1 失败: %v (%s)", err, out)
+	}
+	c1Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := strings.TrimSpace(string(c1Out))
+
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("const v2 = 2;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "add", "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("git add c2 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "commit", "-m", "c2").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c2 失败: %v (%s)", err, out)
+	}
+	c2Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := strings.TrimSpace(string(c2Out))
+
+	if err := InstallHooks(); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "calls.log")
+	fakeAgate := filepath.Join(binDir, "agate")
+	fakeAgateScript := "#!/usr/bin/env bash\necho \"$*\" >> \"" + filepath.ToSlash(logFile) + "\"\nexit 0\n"
+	if err := os.WriteFile(fakeAgate, []byte(fakeAgateScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeGit := filepath.Join(binDir, "git")
+	fakeGitScript := "#!/usr/bin/env bash\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"rev-list\" ]; then\n    echo \"simulated rev-list failure\" >&2\n    exit 128\n  fi\ndone\nexec \"" + filepath.ToSlash(realGitPath) + "\" \"$@\"\n"
+	if err := os.WriteFile(fakeGit, []byte(fakeGitScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(e), "PATH=") && !strings.HasPrefix(e, "ALLOW_AUTOMATED_PUSH=") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env = append(env, "ALLOW_AUTOMATED_PUSH=1")
+
+	prePushPath := filepath.Join(dir, ".git", "custom-hooks", "pre-push")
+	pushLine := "refs/heads/main " + c2 + " refs/heads/main " + c1 + "\n"
+	out, runErr := runPrePushWithStubBin(bashPath, binDir, dir, prePushPath, env, pushLine, "origin", "https://example.invalid/repo.git")
+	if runErr == nil {
+		t.Fatalf("git rev-list 失败时 pre-push 必须 fail-closed 阻断，实际放行: %s", out)
+	}
+	if !strings.Contains(string(out), "禁止退化为仅验证尖端") {
+		t.Fatalf("pre-push 报错应明确说明禁止退化为仅验证尖端，实际输出:\n%s", out)
+	}
+	if calls, readErr := os.ReadFile(logFile); readErr == nil && strings.TrimSpace(string(calls)) != "" {
+		t.Fatalf("历史枚举失败后不应继续调用 agate 验证尖端，实际调用记录:\n%s", calls)
+	}
+}
+
+func TestG03RestoreHookBackupPreservesBackupWhenCopyFails(t *testing.T) {
+	hookDir := t.TempDir()
+	dst := filepath.Join(hookDir, "pre-commit")
+	bak := dst + ".agate.bak"
+	origContent := []byte("#!/usr/bin/env bash\necho user-hook\n")
+	if err := os.WriteFile(bak, origContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte(preCommitScript), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. rename 与 copy 同时失败时必须返回错误，且严禁删除 .agate.bak
+	failRename := func(string, string) error { return errors.New("cross-device rename failed") }
+	failCopy := func(string, string) error { return errors.New("disk full copy failed") }
+	if err := restoreHookBackupFile(bak, dst, failRename, failCopy); err == nil {
+		t.Fatalf("rename 与 copy 均失败时必须返回错误")
+	}
+	bakData, err := os.ReadFile(bak)
+	if err != nil {
+		t.Fatalf("copy 失败后必须保留原备份文件 %s，实际读取失败: %v", bak, err)
+	}
+	if string(bakData) != string(origContent) {
+		t.Fatalf("原备份文件内容被破坏: got=%q want=%q", bakData, origContent)
+	}
+
+	// 2. rename 失败但兜底 copy 成功时，目标文件应还原且清理 .agate.bak
+	okCopy := func(src, target string) error {
+		data, rErr := os.ReadFile(src)
+		if rErr != nil {
+			return rErr
+		}
+		return os.WriteFile(target, data, 0755)
+	}
+	if err := restoreHookBackupFile(bak, dst, failRename, okCopy); err != nil {
+		t.Fatalf("兜底 copy 成功时不应返回错误: %v", err)
+	}
+	restoredData, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restoredData) != string(origContent) {
+		t.Fatalf("还原后的钩子内容不匹配: got=%q want=%q", restoredData, origContent)
+	}
+	if _, err := os.Stat(bak); !os.IsNotExist(err) {
+		t.Fatalf("还原成功后应清理备份文件 %s", bak)
+	}
+}
+
+func TestG03UninstallKeepsHooksPathWhenBackupRestoreFails(t *testing.T) {
+	dir := setupIsolatedGitRepo(t)
+	origWd, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(origWd)
+
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("InstallHooks 失败: %v", err)
+	}
+
+	origRestore := restoreHookBackupsFn
+	t.Cleanup(func() { restoreHookBackupsFn = origRestore })
+	restoreHookBackupsFn = func(string) error {
+		return errors.New("simulated backup restore failure")
+	}
+
+	if err := UninstallHooks(); err == nil {
+		t.Fatalf("还原备份失败时 UninstallHooks 必须返回错误")
+	}
+
+	val, present, err := resolveGitConfigValue(dir, true, "core.hooksPath")
+	if err != nil || !present {
+		t.Fatalf("恢复备份失败后不应提前卸载 core.hooksPath，实际 present=%v err=%v", present, err)
+	}
+	expectedDir := filepath.Join(dir, ".git", "custom-hooks")
+	if !samePhysicalPath(resolveEffectiveHookDir(dir, filepath.Join(dir, ".git"), val), expectedDir) {
+		t.Fatalf("恢复备份失败后 core.hooksPath 应仍指向 %s，实际 %q", expectedDir, val)
+	}
+}
+
+func TestPrePushG01NewBranchToOriginDoesNotSkipCommitsFromOtherRemote(t *testing.T) {
+	bashPath := resolveTestBashPath(t)
+
+	dir := setupIsolatedGitRepo(t)
+	origWd, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(origWd)
+
+	// 创建两个 bare 远端：other 与 origin
+	otherRemote := filepath.Join(t.TempDir(), "other.git")
+	originRemote := filepath.Join(t.TempDir(), "origin.git")
+	if out, err := exec.Command("git", "init", "--bare", otherRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare other 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "init", "--bare", originRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare origin 失败: %v (%s)", err, out)
+	}
+	_ = exec.Command("git", "remote", "add", "other", otherRemote).Run()
+	_ = exec.Command("git", "remote", "add", "origin", originRemote).Run()
+
+	// c1（含脏代码）并先推给 other，使本地存在 refs/remotes/other/*
+	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("debugger;\n"), 0644)
+	_ = exec.Command("git", "add", "app.js").Run()
+	if out, err := exec.Command("git", "commit", "-m", "c1-dirty").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c1 失败: %v (%s)", err, out)
+	}
+	c1Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := strings.TrimSpace(string(c1Out))
+	if out, err := exec.Command("git", "push", "other", "HEAD:refs/heads/feat").CombinedOutput(); err != nil {
+		t.Fatalf("git push other 失败: %v (%s)", err, out)
+	}
+
+	// c2（清理脏代码）
+	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("const clean = 1;\n"), 0644)
+	_ = exec.Command("git", "add", "app.js").Run()
+	if out, err := exec.Command("git", "commit", "-m", "c2-clean").CombinedOutput(); err != nil {
+		t.Fatalf("git commit c2 失败: %v (%s)", err, out)
+	}
+	c2Out, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := strings.TrimSpace(string(c2Out))
+
+	if err := InstallHooks(); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir, err := os.MkdirTemp("", "agate-fakebin-g01-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(binDir)
+	logFile := filepath.Join(binDir, "calls.log")
+	fakeAgate := filepath.Join(binDir, "agate")
+	fakeScript := "#!/usr/bin/env bash\necho \"$*\" >> \"" + filepath.ToSlash(logFile) + "\"\nif [ \"$1\" = \"verify\" ] && [ \"$2\" = \"--commit\" ] && [ \"$3\" = \"" + c1 + "\" ]; then\n  exit 1\nfi\nexit 0\n"
+	if err := os.WriteFile(fakeAgate, []byte(fakeScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(e), "PATH=") && !strings.HasPrefix(e, "ALLOW_AUTOMATED_PUSH=") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env = append(env, "ALLOW_AUTOMATED_PUSH=1")
+
+	prePushPath := filepath.Join(dir, ".git", "custom-hooks", "pre-push")
+	pushLine := "refs/heads/main " + c2 + " refs/heads/main 0000000000000000000000000000000000000000\n"
+	if out, runErr := runPrePushWithStubBin(bashPath, binDir, dir, prePushPath, env, pushLine, "origin", originRemote); runErr == nil {
+		t.Fatalf("向尚未拥有 c1 的 origin 推新分支时必须校验并拦截 c1，实际放行: %s", out)
+	}
+	calls, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(calls), c1) {
+		t.Fatalf("pre-push 向 origin 推新分支不得被 other 远端排除漏验 %s，实际调用:\n%s", c1, calls)
+	}
+}
+
+func TestG03UninstallDoesNotOverwriteUserUpdatedHookWithOldBackup(t *testing.T) {
+	dir := setupIsolatedGitRepo(t)
+	origWd, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(origWd)
+
+	hookDir := filepath.Join(dir, ".git", "custom-hooks")
+	if err := os.MkdirAll(hookDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 先安装含用户 v1 钩子的旧目录，令 InstallHooks 备份 v1 至 pre-commit.agate.bak
+	_ = exec.Command("git", "config", "--local", "core.hooksPath", hookDir).Run()
+	preCommitPath := filepath.Join(hookDir, "pre-commit")
+	v1Hook := []byte("#!/usr/bin/env bash\necho user-hook-v1\n")
+	if err := os.WriteFile(preCommitPath, v1Hook, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("InstallHooks 失败: %v", err)
+	}
+	bakPath := preCommitPath + ".agate.bak"
+	if _, err := os.Stat(bakPath); err != nil {
+		t.Fatalf("InstallHooks 应创建早期备份 %s: %v", bakPath, err)
+	}
+
+	// 用户后续主动将 pre-commit 替换为新的自定义脚本 v2（不再带 agate 标识）
+	v2Hook := []byte("#!/usr/bin/env bash\necho user-hook-v2\n")
+	if err := os.WriteFile(preCommitPath, v2Hook, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := UninstallHooks(); err != nil {
+		t.Fatalf("UninstallHooks 失败: %v", err)
+	}
+
+	gotHook, err := os.ReadFile(preCommitPath)
+	if err != nil {
+		t.Fatalf("读取卸载后 pre-commit 失败: %v", err)
+	}
+	if string(gotHook) != string(v2Hook) {
+		t.Fatalf("卸载时不得用早期备份覆盖用户后来更新的 Hook：got=%q want=%q", gotHook, v2Hook)
+	}
+	gotBak, err := os.ReadFile(bakPath)
+	if err != nil {
+		t.Fatalf("跳过还原时应保留原备份文件 %s: %v", bakPath, err)
+	}
+	if string(gotBak) != string(v1Hook) {
+		t.Fatalf("保留的早期备份内容被破坏: got=%q want=%q", gotBak, v1Hook)
 	}
 }

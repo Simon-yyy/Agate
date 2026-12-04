@@ -132,11 +132,12 @@ func TestBuildReportAndFindLatest(t *testing.T) {
 
 	// 编译输出报告
 	outPath, data, err := BuildReport(ReportOptions{
-		RootDir:     tempDir,
-		AuditResult: &guard.AuditResult{},
-		TestOutput:  "All tests pass",
-		TestPassed:  true,
-		Duration:    "45ms",
+		RootDir:      tempDir,
+		AuditResult:  &guard.AuditResult{},
+		TestOutput:   "All tests pass",
+		TestExecuted: true,
+		TestPassed:   true,
+		Duration:     "45ms",
 	})
 	if err != nil {
 		t.Fatalf("BuildReport 执行失败: %v", err)

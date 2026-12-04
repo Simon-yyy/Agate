@@ -205,12 +205,19 @@ func TestBuildReportE02ExplicitStatusesNoMisleadingInference(t *testing.T) {
 	if data.DynamicStatus != CheckSkipped || data.TestExecuted {
 		t.Fatalf("存在 TestOutput 但 TestExecuted=false 时不应推断为已执行，实际 DynamicStatus=%s TestExecuted=%v", data.DynamicStatus, data.TestExecuted)
 	}
+	if data.Status != "PARTIAL" {
+		t.Fatalf("未执行动态测试且存在跳过检查时 Status 必须为 PARTIAL，实际 %q", data.Status)
+	}
 	raw, err := os.ReadFile(htmlPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "未执行动态测试") {
-		t.Fatalf("DynamicStatus=skipped 时 HTML 应明确显示“未执行动态测试”")
+	htmlStr := string(raw)
+	if !strings.Contains(htmlStr, "未执行动态测试") || !strings.Contains(htmlStr, "PARTIAL") {
+		t.Fatalf("DynamicStatus=skipped 时 HTML 应明确显示 PARTIAL 与“未执行动态测试”")
+	}
+	if strings.Contains(htmlStr, "PASS 准予交付") {
+		t.Fatalf("未执行动态测试时 HTML 严禁显示“PASS 准予交付”")
 	}
 	_ = guard.AuditResult{}
 }
@@ -235,6 +242,22 @@ func TestBuildReportE03DiffSourceAndRange(t *testing.T) {
 	}
 	if !strings.Contains(nonGitData.DiffSource, "非 Git 仓库") {
 		t.Fatalf("非 Git 目录应在 DiffSource 明确标识，实际: %q", nonGitData.DiffSource)
+	}
+
+	// 1b. Non-Git directory even with static & dynamic PASSED must degrade to PARTIAL (never PASS)
+	_, nonGitPassData, err := BuildReport(ReportOptions{
+		RootDir:       nonGitDir,
+		OutputFile:    filepath.Join(nonGitDir, "report-partial.html"),
+		StaticStatus:  CheckPassed,
+		TestExecuted:  true,
+		TestPassed:    true,
+		DynamicStatus: CheckPassed,
+	})
+	if err != nil {
+		t.Fatalf("非 Git 目录 BuildReport 不应崩溃: %v", err)
+	}
+	if nonGitPassData.Status != "PARTIAL" {
+		t.Fatalf("非 Git 目录缺失 Diff 时综合状态不得为 PASS，期望 PARTIAL，实际: %q", nonGitPassData.Status)
 	}
 
 	// 2. Git commit range Base..Head
@@ -272,13 +295,14 @@ func TestBuildReportE03DiffSourceAndRange(t *testing.T) {
 		t.Fatalf("有效 commit 区间应包含 GitDiffLines")
 	}
 
-	// 3. Invalid commit range sets DiffError
+	// 3. Invalid commit range sets DiffError and forces FAIL even when static & dynamic checks pass
 	_, badRangeData, err := BuildReport(ReportOptions{
 		RootDir:       repoDir,
 		OutputFile:    filepath.Join(repoDir, ".ai-memory", "reviews", "bad.html"),
-		SkipGuard:     true,
-		StaticStatus:  CheckSkipped,
-		DynamicStatus: CheckSkipped,
+		StaticStatus:  CheckPassed,
+		TestExecuted:  true,
+		TestPassed:    true,
+		DynamicStatus: CheckPassed,
 		DiffBase:      "nonexistent-commit-sha",
 		DiffHead:      c2,
 	})
@@ -287,6 +311,9 @@ func TestBuildReportE03DiffSourceAndRange(t *testing.T) {
 	}
 	if badRangeData.DiffError == "" {
 		t.Fatalf("无效 commit 区间应记录 DiffError")
+	}
+	if badRangeData.Status != "FAIL" {
+		t.Fatalf("Diff 采集失败时综合状态必须为 FAIL（严禁显示 PASS），实际: %q", badRangeData.Status)
 	}
 }
 
@@ -353,5 +380,73 @@ func TestBuildReportE02ForceFailPreventsPassBanner(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "PASS 准予交付") || !strings.Contains(string(raw), "FAIL 阻断拦截") {
 		t.Fatalf("ForceFail=true 时 HTML 必须渲染 FAIL 阻断拦截而非 PASS 准予交付")
+	}
+}
+
+func TestParseDiffLinesE01TemplateRenameDoesNotBypassSensitiveMask(t *testing.T) {
+	joinDiff := func(lines []DiffLine) string {
+		var b strings.Builder
+		for _, l := range lines {
+			b.WriteString(l.Content)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	// 1. 样板重命名为真实敏感文件 (.env.example -> .env) 与反向重命名 (.env -> .env.example) 均必须整节抑制
+	for _, rawDiff := range []string{
+		strings.Join([]string{
+			"diff --git a/.env.example b/.env",
+			"similarity index 80%",
+			"rename from .env.example",
+			"rename to .env",
+			"--- a/.env.example",
+			"+++ b/.env",
+			"@@ -1 +1 @@",
+			"-TOKEN=placeholder",
+			"+TOKEN=REAL_SECRET_XYZ_111",
+		}, "\n"),
+		strings.Join([]string{
+			"diff --git a/.env b/.env.example",
+			"similarity index 80%",
+			"rename from .env",
+			"rename to .env.example",
+			"--- a/.env",
+			"+++ b/.env.example",
+			"@@ -1 +1 @@",
+			"-TOKEN=REAL_SECRET_XYZ_222",
+			"+TOKEN=placeholder",
+		}, "\n"),
+		strings.Join([]string{
+			"diff --git a/.env.example/foo b/tls.key",
+			"--- a/.env.example/foo",
+			"+++ b/tls.key",
+			"@@ -1 +1 @@",
+			"+SECRET_KEY_MATERIAL_333",
+		}, "\n"),
+	} {
+		out := joinDiff(ParseDiffLines(rawDiff))
+		if !strings.Contains(out, "已抑制 Diff 详细行内容") {
+			t.Fatalf("涉及敏感路径的 Diff 节必须被整节抑制，实际:\n%s", out)
+		}
+		for _, leaked := range []string{"REAL_SECRET_XYZ_111", "REAL_SECRET_XYZ_222", "SECRET_KEY_MATERIAL_333"} {
+			if strings.Contains(out, leaked) {
+				t.Fatalf("敏感 Diff 明文泄露 (%s):\n%s", leaked, out)
+			}
+		}
+	}
+
+	// 2. 纯样板文件自身修改 (.env.example -> .env.example) 不得误伤
+	pureTemplateDiff := strings.Join([]string{
+		"diff --git a/.env.example b/.env.example",
+		"--- a/.env.example",
+		"+++ b/.env.example",
+		"@@ -1 +1 @@",
+		"-SAMPLE_URL=http://localhost:3000",
+		"+SAMPLE_URL=http://localhost:8080",
+	}, "\n")
+	out := joinDiff(ParseDiffLines(pureTemplateDiff))
+	if strings.Contains(out, "已抑制 Diff 详细行内容") || !strings.Contains(out, "http://localhost:8080") {
+		t.Fatalf("纯样板文件 .env.example 改动应正常保留 Diff 内容，实际:\n%s", out)
 	}
 }

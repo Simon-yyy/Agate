@@ -284,8 +284,17 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				}
 				clearNativeApproval(&snap)
 				clearNativePlan(&snap)
+				snap.PrevUserInput = snap.ActiveUserInput
+				snap.TurnSeq++
 				snap.ActiveTurnID = nextTurnID
 				snap.ActiveTurnExplicit = false
+				snap.ActiveUserInput = instruction
+				if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
+					snap.MaxObservedStep = event.StepIndex
+				}
+				if snap.MaxObservedStep > snap.MinResponseStep {
+					snap.MinResponseStep = snap.MaxObservedStep
+				}
 				snap.ObservedRead = false
 				snap.ObservedReadPath = ""
 				snap.ContextPath = ""
@@ -301,8 +310,17 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			if artErr != nil {
 				clearNativeApproval(&snap)
 				clearNativePlan(&snap)
+				snap.PrevUserInput = snap.ActiveUserInput
+				snap.TurnSeq++
 				snap.ActiveTurnID = nextTurnID
 				snap.ActiveTurnExplicit = false
+				snap.ActiveUserInput = instruction
+				if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
+					snap.MaxObservedStep = event.StepIndex
+				}
+				if snap.MaxObservedStep > snap.MinResponseStep {
+					snap.MinResponseStep = snap.MaxObservedStep
+				}
 				snap.ObservedRead = false
 				snap.ObservedReadPath = ""
 				snap.ContextPath = ""
@@ -332,8 +350,17 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				clearNativeApproval(&snap)
 				clearNativePlan(&snap)
 			}
+			snap.PrevUserInput = snap.ActiveUserInput
+			snap.TurnSeq++
 			snap.ActiveTurnID = nextTurnID
 			snap.ActiveTurnExplicit = firstText(event.TurnID, event.EventID) != ""
+			snap.ActiveUserInput = instruction
+			if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
+				snap.MaxObservedStep = event.StepIndex
+			}
+			if snap.MaxObservedStep > snap.MinResponseStep {
+				snap.MinResponseStep = snap.MaxObservedStep
+			}
 			snap.ObservedRead = false
 			snap.ObservedReadPath = ""
 			snap.WorkspaceRoot = workspace
@@ -397,10 +424,38 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 					decision = NativeDecision{Block: false}
 					return nil
 				}
-				if event.TurnID == "" && snap.ActiveTurnExplicit {
-					decision = NativeDecision{Block: false}
-					return nil
+				if event.TurnID == "" {
+					if snap.ActiveTurnExplicit || snap.PlanConfirmed || snap.Consumed {
+						decision = NativeDecision{Block: false}
+						return nil
+					}
+					hostLower := strings.ToLower(strings.TrimSpace(opts.Host))
+					if hostLower != "antigravity" && hostLower != "claude" {
+						decision = NativeDecision{Block: false}
+						return nil
+					}
+					evUser := strings.TrimSpace(event.UserInput)
+					actUser := strings.TrimSpace(snap.ActiveUserInput)
+					prevUser := strings.TrimSpace(snap.PrevUserInput)
+					if evUser != "" && actUser != "" && evUser != actUser {
+						decision = NativeDecision{Block: false}
+						return nil
+					}
+					if event.HasStepBound && snap.MinResponseStep > 0 && event.StepIndex <= snap.MinResponseStep {
+						decision = NativeDecision{Block: false}
+						return nil
+					}
+					if snap.TurnSeq >= 2 && !event.HasStepBound {
+						hasDistinctUser := evUser != "" && actUser != "" && evUser == actUser && (prevUser == "" || actUser != prevUser)
+						if !hasDistinctUser {
+							decision = NativeDecision{Block: false}
+							return nil
+						}
+					}
 				}
+			}
+			if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
+				snap.MaxObservedStep = event.StepIndex
 			}
 			if snap.ObservedRead {
 				if candidate := ParseNativePlan(event.Text, workspace); candidate != nil {
@@ -413,7 +468,12 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 						actionErr = saveErr
 						return nil
 					}
+					decision = NativeDecision{Block: false}
+					return nil
 				}
+			}
+			if event.HasStepBound && snap.MaxObservedStep == event.StepIndex {
+				_ = store.SaveSnapshot(snap)
 			}
 			decision = NativeDecision{Block: false}
 			return nil

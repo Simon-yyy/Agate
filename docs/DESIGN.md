@@ -50,16 +50,16 @@
 ### 2.2 CLI 核心引擎
 采用 Go 编写的单二进制可执行文件：
 - **`pkg/adapter`**：统一规约分发器、只读计划引擎与宿主原生 Hook 规划器（`adapter.go` / `plan.go` / `native_plan.go`），将内嵌或全局规约按三大渲染范式（`markdown` 受管区块、`frontmatter-md` 保留或生成 YAML 头部的 `.mdc`、`pointer` 轻量寻路指针并内嵌规则哈希摘要）合并至 `AGENTS.md`、`.gemini/GEMINI.md`、`.cursorrules`、`CLAUDE.md`、`.windsurfrules` 及开放式自定义入口，支持双重快照复核、跨工具受管标记拦截、Git 跟踪保护（含大小写不敏感 `os.SameFile` 校验）、双向重叠读取诊断，以及原生 Hook 装配（`--native-hooks=auto|off|require`、基于稳定特征识别、`ListNativeHookStatus` 与 `RollbackNativeHooksCount`）；
-- **`pkg/git`**：Git 仓库探查与自动化建库引擎（`exclude.go` / `hook.go` / `diff.go` / `repo.go`），管理 18 项默认 `.git/info/exclude` 受管块、Git Worktree 寻径、物理路径穿透（`ResolvePhysicalDir`）与受保护根目录拦截、空仓库（Unborn HEAD）分支回退、`GetGitDiffRange` 显式错误采集，以及本地 Hook 生命周期（`pre-push` 绑定待推送提交快照逐提交调用 `agate verify --commit`、`.agate_hooks_meta.json` + `.agate.bak` 第三方链式代理与卸载恢复）；
+- **`pkg/git`**：Git 仓库探查与自动化建库引擎（`exclude.go` / `hook.go` / `diff.go` / `repo.go`），管理 18 项默认 `.git/info/exclude` 受管块、Git Worktree 寻径、物理路径穿透（`ResolvePhysicalDir`）与受保护根目录拦截、空仓库（Unborn HEAD）分支回退、`GetGitDiffRange` / `GetGitDiffBetweenTrees` 显式错误采集与双树对比，以及本地 Hook 生命周期（`pre-push` 按目标远端 `refs/remotes/<remote>/*` 枚举增量提交逐提交调用 `agate verify --commit` 且 `rev-list` 失败即阻断；`.agate_hooks_meta.json` + `.agate.bak` 第三方链式代理；卸载先校验目标归属防止覆盖用户后续新 Hook 并先恢复备份再改 `core.hooksPath`）；
 - **`pkg/guard`**：Phase 0 静态合规与安全审计引擎，执行敏感凭据、超大文件、断点残留、绝对路径等 7 大红线拦截，支持固定 Git Tree OID 索引快照暂存区定向审查（`RunStagedChangesAuditWithSnapshot`，含双地图暂存校验、不回退工作树）、`MaskSensitiveText` 多行 PEM 私钥与引号密钥脱敏、基于 `--directory` 的整目录忽略缓存查询，以及 `guard.large_file_mb`、`guard.todo`、`guard.absolute_path` 策略覆盖；
-- **`pkg/relay`**：跨 Agent 与多角色（`dev`/`test`/`ops`）任务接力状态机中枢，管理双模 `TASK.md`（含 `snapshot_digest`、`receipt_digest`、`verify_mode`、`revision` 字段）、`.ai-memory/sessions/active-role.md` 会话角色卡、租约互斥锁（含同工具多窗口 `session_id` 隔离）、`task.lock.transition` 过渡锁及 OS 级文件互斥锁（`lock_os_windows.go` / `lock_os_unix.go`）、只读预检前置与锁事务基线回滚、`ComputeWorkspaceDigest`（纳入 `vendor/`）、`ops` 物证 SHA-256 + `<meta name="agate-evidence">` 绑定校验及接力四要素；
-- **`pkg/reporter`**：自包含单文件 HTML 审查报告引擎，汇聚已脱敏安全审计、Diff 对比、任务看板与四态检查结论（`passed`/`failed`/`blocked`/`skipped`，明确区分“未执行动态测试”与“动态测试未通过”），支持 `Shareable` 脱敏模式、`DiffSource`/`DiffError` 显式区分及 `<meta name="agate-evidence">` 签名注入，并支持跨平台浏览器安全唤起；
+- **`pkg/relay`**：跨 Agent 与多角色（`dev`/`test`/`ops`）任务接力状态机中枢，管理双模 `TASK.md`（含 `snapshot_digest`、`receipt_digest`、`verify_mode`、`revision` 字段）、`.ai-memory/sessions/active-role.md` 会话角色卡、租约互斥锁（含同工具多窗口 `session_id` 隔离，锁含非空 `session_id` 时拒绝空会话调用方除非 `--force`）、`task.lock.transition` 过渡锁及 OS 级文件互斥锁（`lock_os_windows.go` / `lock_os_unix.go`）、只读预检前置与锁事务基线回滚、`Claim` 与 `Resume` 共用 `validateHandoffTarget` 核验目标、两阶段延迟 HTML 报告发布（先写 `.pending-review-*`，完成角色卡/看板/释锁后再原子 `os.Rename` 为 `review-*` 并透传清理错误）、`ComputeWorkspaceDigest`（`git --no-optional-locks ls-files --stage -z` + `vendor/` + `node_modules/` + 防环路符号链接真实目标内容）、`ops` 物证 SHA-256 + `<meta name="agate-evidence">` 绑定校验及接力四要素；
+- **`pkg/reporter`**：自包含单文件 HTML 审查报告引擎，汇聚已脱敏安全审计、Diff 对比、任务看板与四态检查结论（`passed`/`failed`/`blocked`/`skipped`，明确区分“未执行动态测试”与“动态测试未通过”），支持 `StagedBaseTreeOID` 冻结双树 Diff、`Shareable` 脱敏模式、`DiffSource`/`DiffError` 显式区分及 `<meta name="agate-evidence">` 签名注入（综合状态严格三分：Git Diff 采集失败强制判 `FAIL`，非 Git 缺失 Diff 或存在跳过检查判 `PARTIAL`，均禁出 `PASS`），并支持跨平台浏览器安全唤起；
 - **`pkg/harness`**：地图骨架生成器、跨平台文件操作、相对路径自适应软链回退与真原子写入机制；
 - **`internal/templates`**：通过 `go:embed` 将标准规约、地图骨架、任务模板与审查 HTML 模板固化进可执行二进制中，支持脱网离线运行；
 - **`pkg/agent`**：多源身份感知、宿主探测与冲突仲裁引擎（`context.go`、`registry.go`、`collector.go`、`collector_windows.go`、`collector_linux.go`、`collector_other.go`、`session.go`、`profile.go`、`native_runtime*.go`），解耦宿主编辑器（Editor）与执行者（Runner），综合内置/自定义档案指纹、远程白名单路径（`/.cursor-server/`）、跨平台受限祖先进程探针（Windows 采用 8 层深度 ToolHelp 进程快照/Unicode 路径/防环/PID 复用校验，精确匹配 `Cursor.exe`、`Code.exe`、`Code - Insiders.exe` 并脱敏；Linux 保持 4 层 `/proc`）、Windows 可执行文件版本资源探测（`ProductVersion`/`FileVersion`）与 `AGATE_SESSION_CONTEXT` 跨会话安全信封（缺失 `src`/`source` 归一化为 `unknown` 并降级拒绝）执行三态仲裁（`known`/`unknown`/`ambiguous`），并提供开放式工具档案校验；
 - **`pkg/config`**：三层策略配置中心（个人全局 `~/.agate/config.toml` + 团队项目 `.agate/config.toml` + 本机私有 `.agate/config.local.toml`），支持解析期 `NormalizeGuardPolicy` 策略规范化、基于文件级互斥锁与原子替换的 `UpsertProfile` 及本机安全门禁单调收紧（Monotonic Tightening）；
 - **`pkg/workspace`**：多工具窗口级独立视图引擎（`workspace.go`），在 `.ai-memory/workspaces/<target>.code-workspace` 生成带托管归属指纹（`agateManaged`/`agateTarget`/`agateDigest`）且规则过滤清单动态派生自 `pkg/agent` 注册表的 `files.exclude` 视图，零侵入团队 `.vscode/settings.json`；
-- **`pkg/prompt`**：提示词物理锚定、双轨编译与多宿主统一原生 Hook 引擎（`compiler.go`、`native_hook.go`、`native_workflow.go`、`native_store.go`、`native_store_lock_windows.go`、`native_store_lock_unix.go`、`cursor_hook.go`、`antigravity_hook.go`、`claude_hook.go`、`codex_hook.go`、`windsurf_hook.go`、`workflow.go`），通过 `git --no-optional-locks status --porcelain=v1 -z` 自动采集 Git 活跃现场、`MAP.md` 关联模块切片、`TASK.md` 在途断点与 `MEMORY.md` 准入卡片，区分 `explicit`/`inferred_dirty`/`unresolved` 三级锚定置信度，支持 `-s/--scope` 显式目标纠偏、`--no-dirty` 脏文件隔离、清晰指令收敛模式、内置 `agate-plan` 候选格式要求、多宿主 `v2` OS 会话锁隔离与 `--set-diagnosis` 同步更新 `v2` 快照、诊断五要素结构化校验（`ValidateDiagnosisOutput` / `UpdateDiagnosisState`）。原生 Hook 只门禁结构化文件编辑（含 Antigravity `replace_file_content`/`multi_replace_file_content` 与 Codex 严格解析校验的 `apply_patch`）：上下文已读、诊断状态、单独「执行」、轮次和目标路径。其余工具在会话有效后直接放行，不看命令文本、不看诊断。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。统一流程与旧的 Cursor `preToolUse` 都执行这条规则。是否该查、该改、该提交由宿主 Agent 按规约判断。Antigravity IDE 2.8.0 的 `PostInvocation` 无 `response` 时结合 `USER_INPUT` 下界与 `lastUserInput` 回读 `transcriptPath`，确认轮缺少 TurnID 时绑定当前 `ActiveTurnID`。契约见 [多宿主统一 Native Hook 契约](../contexts/context.md#多宿主统一-native-hook-契约) 与 [Antigravity IDE 原生 Hook](../contexts/context.md#antigravity-ide-原生-hook)。
+- **`pkg/prompt`**：提示词物理锚定、双轨编译与多宿主统一原生 Hook 引擎（`compiler.go`、`native_hook.go`、`native_workflow.go`、`native_store.go`、`native_store_lock_windows.go`、`native_store_lock_unix.go`、`cursor_hook.go`、`antigravity_hook.go`、`claude_hook.go`、`codex_hook.go`、`windsurf_hook.go`、`workflow.go`），通过 `git --no-optional-locks status --porcelain=v1 -z` 自动采集 Git 活跃现场、`MAP.md` 关联模块切片、`TASK.md` 在途断点与 `MEMORY.md` 准入卡片，区分 `explicit`/`inferred_dirty`/`unresolved` 三级锚定置信度，支持 `-s/--scope` 显式目标纠偏、`--no-dirty` 脏文件隔离、清晰指令收敛模式、内置 `agate-plan` 候选格式要求、多宿主 `v2` OS 会话锁隔离与 `--set-diagnosis` 同步更新 `v2` 快照、诊断五要素结构化校验（`ValidateDiagnosisOutput` / `UpdateDiagnosisState`）、Windsurf `execution_id`/`turn_id` 绑定、Claude `transcript_path` 步界扫描与基于 `TurnSeq`/`PrevUserInput`/`MinResponseStep` 的空 `TurnID` 迟到回复防护。原生 Hook 只门禁结构化文件编辑（含 Antigravity `replace_file_content`/`multi_replace_file_content` 与 Codex 支持 heredoc/缩进头/引号与无前缀 unified diff 的 `apply_patch` 严格解析）：上下文已读、诊断状态、单独「执行」、轮次和目标路径。其余工具在会话有效后直接放行，不看命令文本、不看诊断。没有会话标识时，Read、Shell、MCP 和文件编辑都拒绝，理由为「缺少会话标识，拒绝工具调用」。统一流程与旧的 Cursor `preToolUse` 都执行这条规则。是否该查、该改、该提交由宿主 Agent 按规约判断。Antigravity IDE 2.8.0 的 `PostInvocation` 无 `response` 时结合 `USER_INPUT` 下界与 `lastUserInput` 回读 `transcriptPath`，确认轮缺少 TurnID 时绑定当前 `ActiveTurnID`。契约见 [多宿主统一 Native Hook 契约](../contexts/context.md#多宿主统一-native-hook-契约) 与 [Antigravity IDE 原生 Hook](../contexts/context.md#antigravity-ide-原生-hook)。
 
 ### 2.3 底层 Git 与执行层
 - **隐形隔离机制**：利用 Git 内置的 `.git/info/exclude` 本地私有忽略文件，采用受管标记块（Managed Block）增量原子注入 18 项默认清单（含 `.agate/config.local.toml`），避免修改团队共用的 `.gitignore`；
@@ -164,7 +164,7 @@ agate/
 
 ### 3.3 CI 远程门禁
 
-`.github/workflows/agate.yml` 在 Pull Request 和 `main` 推送事件中执行 `agate ci verify [--base <ref>] [--head <ref>]`；GitLab 可使用 `.gitlab-ci.yml`。该入口固定启用严格验证、`Shareable` 可分享脱敏模式与 HTML 报告，并在未显式传入 `--base`/`--head` 时自动解析 GitHub Actions / GitLab CI 环境变量或回退 `HEAD~1..HEAD`。本地 `pre-commit` / `pre-push` 属于开发体验层，远程 CI 才是最终合并裁决层；即使本地使用 `--no-verify` 绕过 Hook，Required status check 仍会阻止未通过的 Pull Request 合并。
+`.github/workflows/agate.yml` 在 Pull Request 和 `main` 推送事件中注入不可变 PR 基线环境变量（`GITHUB_PR_BASE_SHA` / `GITHUB_PR_HEAD_SHA`）并执行 `agate ci verify [--base <ref>] [--head <ref>]`；GitLab 可使用 `.gitlab-ci.yml`。该入口固定启用严格验证、`Shareable` 可分享脱敏模式与 HTML 报告：优先采用显式范围与不可变 PR 基线（`GITHUB_PR_BASE_SHA` / `GITHUB_EVENT_PATH` / 合并提交首父提交 `head^1`），次选 `GITHUB_BASE_REF` 等分支/CI 变量或回退 `HEAD~1..HEAD`；只要目标 `head` 存在即始终通过 `--commit <head>` 隔离校验，若显式参数或 CI 环境变量给出了不可解析的目标提交则直接报错阻断（严禁回退校验当前工作树）。本地 `pre-commit` / `pre-push` 属于开发体验层，远程 CI 才是最终合并裁决层；即使本地使用 `--no-verify` 绕过 Hook，Required status check 仍会阻止未通过的 Pull Request 合并。
 
 ### 3.4 可选 Jev 语义决策适配层（规划）
 
@@ -239,8 +239,8 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
 
 #### 3. 暂存区与提交快照精准审查 (`agate verify --staged` / `--commit <ref>`)
 解决工作区脏代码与实际准备提交或推送内容脱节的痛点：
-- `--staged` 固定锁定 Git 索引（Index）Tree OID 快照并获取变更条目，结合 `git show` 从固定树快照直接读取待提交内容（包含双地图暂存校验、不回退工作树）与隔离测试；
-- `--commit <ref>`（由 `pre-push` 按待推送提交列表逐一触发）对指定提交对象检出隔离快照执行静态审计与动态测试；
+- `--staged` 固定锁定基准树（`HEAD^{tree}` 或空树）与 Git 索引（Index）Tree OID 快照，结合 `git show` 与双树对比 `GetGitDiffBetweenTrees` 直接审查待提交内容（包含双地图暂存校验、不回退工作树）与隔离测试，保障验证期 `HEAD` 漂移不污染报告 Diff；
+- `--commit <ref>`（由 `pre-push` 或 `agate ci verify` 按目标提交触发）先将 `<ref>` 解析为不可变 40 位提交 SHA 并检出隔离快照执行静态审计、动态测试与报告 Diff 绑定；
 - 仅当暂存区或待推送提交内容触发安全红线或测试失败时阻断，未暂存的本地探索性脏代码互不干扰。
 
 ### 3.8 跨 Agent 任务接力与状态机设计 (Agate Relay)
@@ -249,26 +249,26 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
 1. **状态机全生命周期驱动**：
    ```
    [TODO / 空闲]
-         │  agate task claim
+         │  agate task claim (HANDOVER_READY/BLOCKED 且非 --force 时同样核验 next_agent / next_role)
          ▼
      [CLAIMED]
          │  代码编辑中
          ▼
    [IN_PROGRESS]
-         │  agate task handover (只读预检前置 -> Phase 0 + 动态测试门禁 -> 锁事务基线核验并产出 HTML 物证)
+         │  agate task handover (只读预检前置 -> Phase 0 + 动态测试门禁 -> 锁内写看板/释锁 -> 原子重命名发布 HTML 物证)
          ▼
    [HANDOVER_READY] ──── agate task resume (核验 next_agent / next_role) ────► [IN_PROGRESS] (新 Agent 接棒)
          │
-         │  agate task done (只读预检前置 -> 全量门禁/ops 物证核验 -> 事务基线核验并解绑互斥锁)
+         │  agate task done (只读预检前置 -> 全量门禁/ops 物证核验 -> 事务写看板/解绑锁 -> 原子重命名发布 HTML)
          ▼
       [DONE] (终态归档)
    ```
 2. **多 Agent / 多会话租约互斥锁与 OS 级过渡守护 (`pkg/relay/lock.go` & `lock_os_*.go`)**：
-   - 采用 `.ai-memory/locks/task.lock` 软互斥保护，配对 `task.lock.transition` 原子排他过渡锁与跨进程 OS 级文件互斥锁 `task.lock.oslock`（Windows `LockFileEx` / Unix `Flock`，覆盖 `AcquireLock`、`ReleaseLock` 及过期过渡锁原子重命名回收），记录持有者 Agent、角色（`role`）、会话标识（`session_id`）与到期时间；
+   - 采用 `.ai-memory/locks/task.lock` 软互斥保护，配对 `task.lock.transition` 原子排他过渡锁与跨进程 OS 级文件互斥锁 `task.lock.oslock`（Windows `LockFileEx` / Unix `Flock`，覆盖 `AcquireLock`、`ReleaseLock` 及过期过渡锁原子重命名回收），记录持有者 Agent、角色（`role`）、会话标识（`session_id`）与到期时间；当现行锁带有非空 `session_id` 时，严格拒绝空会话 ID 调用方（除非传入 `--force`）；
    - 默认 2 小时租约，超时自动释放，杜绝 Agent 异常退出导致的死锁；支持同工具多窗口会话隔离与 `--force` 应急强制抢占。
-3. **多角色协同、事务基线与代码快照绑定 (`pkg/relay/relay.go`)**：
+3. **多角色协同、事务基线、延迟发布与代码快照绑定 (`pkg/relay/relay.go`)**：
    - 支持 `--role dev|test|ops` 与 `--next-role` 角色流转，在 `.ai-memory/sessions/active-role.md` 生成当前会话专属角色边界卡（零侵入根目录共享 `AGENTS.md`/`.cursorrules`）；
-   - `handover` 与 `done` 先执行只读预检（`PreflightHandoverBaseline` / `PreflightDoneBaseline`）再调度动态自检，提交阶段在同一锁事务内复核基线与租约代次（失败自动回滚）；`ComputeWorkspaceDigest` 纳入 `vendor/` 目录绑定真实测试输入；`ops` 角色跳过复验时强制核验前序 HTML 的 SHA-256 与 `<meta name="agate-evidence">` 结构化绑定。
+   - `handover` 与 `done` 先执行只读预检（`PreflightHandoverBaseline` / `PreflightDoneBaseline`）再调度动态自检，锁外先写入 `.pending-review-*.html`（不暴露给 `FindLatestReport`），事务锁内复核基线并依次完成角色卡、看板写入与租约释放后再原子 `os.Rename` 发布正式 `review-*.html`（任一步失败全量回滚并通过 `errors.Join` 透传 `removeReportFile` 清理错误）；`ComputeWorkspaceDigest` 通过 `git --no-optional-locks ls-files --stage -z` 免疫 `git status` 索引 stat 刷新假漂移，并完整纳入 `vendor/`、`node_modules/` 与防环路符号链接真实目标内容；`ops` 角色跳过复验时强制核验前序 HTML 的 SHA-256 与 `<meta name="agate-evidence">` 结构化绑定；`task done` 按 `verify_mode` 区分终态输出口径（跳验或纯静态绝不宣称具备上线/合并条件）。
 4. **不可篡改流转审计时间线 (Handover Timeline)**：
    - 每次交接在 `TASK.md` 正文末尾自动追加结构化表格行（自动转义备注中的 `|` 分隔符），记录交接时间、From/To、HTML 审查物证与批注；
    - 解析时采用通用非贪婪二级标题截断与 CRLF 归一化，彻底防御 Markdown 表格对“暗坑警示”四要素的污染。
@@ -276,14 +276,14 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
 ### 3.9 自包含单文件 HTML 审查报告引擎 (Agate Reporter)
 用于解决团队异步代码评审、自检物证核验与合规归档：
 - **纯原生自包含**：HTML 模板内嵌样式与折叠脚本，零外部 CDN 网络依赖，脱网双击即看；
-- **四态汇聚、脱敏与元数据绑定**：采用 `passed`/`failed`/`blocked`/`skipped` 四态检查结论并显式区分 `DiffSource`/`DiffError`，聚合展示已脱敏（覆盖多行 PEM 私钥与引号密钥）的 Phase 0 7 大安全红线体检、Git 分支与暂存区/工作区/范围 Diff 对比、当前任务状态机与自动化单测日志；`Shareable` 模式进一步限制私有看板与敏感文件 Diff 并注入 `<meta name="agate-evidence">`；
+- **四态汇聚、三态综合结论、脱敏与元数据绑定**：采用 `passed`/`failed`/`blocked`/`skipped` 四态检查结论并显式区分 `DiffSource`/`DiffError`（Git 仓库内 Diff 采集报错直接纳入 `hasFailure` 输出 `FAIL`，非 Git 缺失 Diff 或存在跳过项降级为 `PARTIAL`，两者均禁止给出 `PASS`），聚合展示已脱敏（覆盖多行 PEM 私钥与引号密钥）的 Phase 0 7 大安全红线体检、Git 分支与冻结双树暂存/工作区/范围 Diff 对比、当前任务状态机与自动化单测日志；`Shareable` 模式进一步限制私有看板与敏感文件 Diff 并注入 `<meta name="agate-evidence">`；
 - **跨平台安全弹出**：`pkg/reporter/browser.go` 原生支持 Windows (`rundll32 url.dll,FileProtocolHandler`，规避 `cmd.exe` 元字符注入)、macOS (`open`) 与 Linux (`xdg-open`) 浏览器秒级自动唤起并异步回收子进程句柄。
 
 ### 3.10 两振熔断机制 (Two-Strike Circuit Breaker) 物理实现
 为了在物理层彻底杜绝 AI Agent 面对报错盲目猜测、反复死循环改动代码：
 - `cmd/verify.go` 在 `.ai-memory/.verify_streak` 中原子维护连续自检失败计数，并由 `.ai-memory/locks/verify-streak.lock` 串行化保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试）；
-- 只要有任意一次自检成功通过，计数器即刻原子重置为 0；
-- 当检测到连续自检失败次数 `>= 2` 时，CLI 强行向终端输出醒目红色熔断警示框，提示 Agent 必须停手交还主控权；人类传入 `--resume-after-break` 后，唯有当次恢复自检真正通过才会清除熔断计数。
+- 唯有当静态审计未跳过且动态测试实际执行并通过时（包括 `agate task handover`/`done`），计数器才重置归零；空暂存、`--skip-guard` 或 `[SKIP:NO_TOOLCHAIN]` 等未完整校验分支均保留原有失败计数；
+- 当检测到连续自检失败次数 `>= 2` 时，CLI 强行向终端输出醒目红色熔断警示框，提示 Agent 必须停手交还主控权；人类传入 `--resume-after-break` 后，唯有当次完整执行静态+动态自检并真正通过才会解除熔断计数，未完整执行时直接返回红色 `[FAIL]` 并保留原计数。
 
 ### 3.11 开放式工具扩展体系与多工具独立窗口视图 (`agate profile` & `agate workspace`)
 针对 AI 编程工具生态无法静态穷举以及同仓多工具规则并存干扰两大架构挑战：
@@ -309,7 +309,7 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
    - `explicit`（高置信度）：指令包含明确路径或传入 `-s/--scope` 时，自动折叠无关工作区脏文件列表（仅保留脏文件总数摘要），并将 `agate-intent` 指引切换为“防画蛇添足收敛模式”（遵循最小影响原则，无额外连带直接填“无”）；
    - `inferred_dirty`（推测兜底）：指令未指明路径且仅靠 Git 脏文件关联时，显式打上 `[推测锚定-待核验]` 警示，防止无关脏文件误导模型；
    - `unresolved`（未决澄清）：未命中路径且无关联脏文件（或启用 `--no-dirty`）时，引导模型结合 3-Hop 双地图向用户澄清；
-3. **显式纠偏参数、v2 会话隔离与原生 Hook 门禁闭环**：支持 `-s/--scope` 强制锁定目标（拦截空白字符串与孤立顶层容器目录 `pkg`/`internal` 并自动去重）及 `--no-dirty` 排除脏文件干扰；内置信封同步要求 `agate-plan` 候选格式登记；多宿主原生 Hook 快照存储于 `.git/agate/requests/v2/<host>/<workspace-hash>/` 并受跨进程 OS 级文件锁（`LockFileEx`/`Flock`）保护，`--set-diagnosis` 同步更新 `v2` 快照，且 Antigravity `replace_file_content`/`multi_replace_file_content` 与 Codex 严格解析校验的 `apply_patch` 均统一纳入结构化文件编辑门禁。
+3. **显式纠偏参数、v2 会话隔离、多宿主轮次归属与原生 Hook 门禁闭环**：支持 `-s/--scope` 强制锁定目标（拦截空白字符串与孤立顶层容器目录 `pkg`/`internal` 并自动去重）及 `--no-dirty` 排除脏文件干扰；内置信封同步要求 `agate-plan` 候选格式登记；多宿主原生 Hook 快照存储于 `.git/agate/requests/v2/<host>/<workspace-hash>/` 并受跨进程 OS 级文件锁（`LockFileEx`/`Flock`）保护，`--set-diagnosis` 同步更新 `v2` 快照；Windsurf 提取 `execution_id`/`turn_id`、Claude Code 扫描 `transcript_path` 步界与用户输入、Antigravity `PreInvocation` 记录步界下限并结合 `TurnSeq`/`PrevUserInput`/`MinResponseStep` 阻断空 `TurnID` 迟到回复；Antigravity `replace_file_content`/`multi_replace_file_content` 与 Codex（支持 heredoc 解包、显式状态机识别缩进头部、引号 `diff --git`/时间戳/无前缀 unified diff）严格解析校验的 `apply_patch` 均统一纳入结构化文件编辑门禁。
 
 ---
 

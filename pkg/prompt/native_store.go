@@ -29,6 +29,11 @@ type NativeSnapshot struct {
 	WorkspaceRoot      string               `json:"workspace_root,omitempty"`
 	ActiveTurnID       string               `json:"active_turn_id"`
 	ActiveTurnExplicit bool                 `json:"active_turn_explicit,omitempty"`
+	ActiveUserInput    string               `json:"active_user_input,omitempty"`
+	PrevUserInput      string               `json:"prev_user_input,omitempty"`
+	TurnSeq            int                  `json:"turn_seq,omitempty"`
+	MinResponseStep    int                  `json:"min_response_step,omitempty"`
+	MaxObservedStep    int                  `json:"max_observed_step,omitempty"`
 	ContextPath        string               `json:"context_path,omitempty"`
 	DeliveryMode     string               `json:"delivery_mode,omitempty"`
 	ObservedRead     bool                 `json:"observed_read"`
@@ -227,11 +232,13 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 			storeDir  string
 			host      string
 			sessionID string
+			turnID    string
 			wsRoot    string
 			staleTurn bool
 		}
 		var currentMatch *v2Match
 		var endedMatch bool
+		var sessionOnlyMatch bool
 		var otherWorkspaceMatch bool
 
 		for _, hostEntry := range hostEntries {
@@ -274,10 +281,13 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 					if snap.PlanCandidate != nil && strings.TrimSpace(snap.PlanCandidate.TurnID) != "" {
 						planKey = RecordID(snap.SessionID, snap.PlanCandidate.TurnID, snapWS)
 					}
-					matchesActive := (activeKey != "" && activeKey == reqID) || (snap.SessionID == reqID && snap.ActiveTurnID != "")
+					matchesActive := activeKey != "" && activeKey == reqID
 					matchesEndedPlan := planKey != "" && planKey == reqID && planKey != activeKey
 
 					if !matchesActive && !matchesEndedPlan {
+						if isSameWS && snap.SessionID == reqID {
+							sessionOnlyMatch = true
+						}
 						continue
 					}
 					if !isSameWS {
@@ -292,6 +302,7 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 						storeDir:  storeDir,
 						host:      hostEntry.Name(),
 						sessionID: snap.SessionID,
+						turnID:    snap.ActiveTurnID,
 						wsRoot:    snapWS,
 					}
 					break
@@ -328,7 +339,7 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 					return nil
 				}
 				curActiveKey := RecordID(snap.SessionID, snap.ActiveTurnID, firstText(snap.WorkspaceRoot, absWork))
-				if curActiveKey != reqID && snap.SessionID != reqID {
+				if snap.ActiveTurnID != currentMatch.turnID || curActiveKey != reqID {
 					updateErr = fmt.Errorf("请求轮次已切换，拒绝更新过期轮次的诊断状态")
 					return nil
 				}
@@ -359,6 +370,9 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 		}
 		if endedMatch {
 			return "", "", fmt.Errorf("请求轮次已结束，拒绝更新过期轮次的诊断状态")
+		}
+		if sessionOnlyMatch {
+			return "", "", fmt.Errorf("诊断状态更新必须绑定具体请求轮次标识 (--request-id)，禁止仅按会话 ID 跨轮更新")
 		}
 		if otherWorkspaceMatch {
 			return "", "", fmt.Errorf("请求属于其他工作区，拒绝跨工作区更新诊断状态")

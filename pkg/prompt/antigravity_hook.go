@@ -76,6 +76,10 @@ func (a *AntigravityAdapter) Decode(eventName string, payload []byte) (NativeEve
 		event.Kind = NativeEventSubmit
 		event.Text = prompt
 		event.TrustedUser = true
+		if stepLimit, hasStep := antigravitySubmitStepBound(body); hasStep {
+			event.StepIndex = stepLimit
+			event.HasStepBound = true
+		}
 
 	case "PreToolUse":
 		event.Kind = NativeEventBeforeTool
@@ -114,7 +118,13 @@ func (a *AntigravityAdapter) Decode(eventName string, payload []byte) (NativeEve
 	case "PostInvocation":
 		event.Kind = NativeEventResponseCompleted
 		// 显式 response 优先。IDE 2.8.0 不传该字段，回复在 transcriptPath 的 PLANNER_RESPONSE 里。
-		event.Text = antigravityModelReply(body)
+		event.UserInput = strings.TrimSpace(body.LastUserInput)
+		reply, replyStep := antigravityModelReplyWithStep(body)
+		event.Text = reply
+		if replyStep > 0 {
+			event.StepIndex = replyStep
+			event.HasStepBound = true
+		}
 
 	default:
 		return NativeEvent{}, fmt.Errorf("%w: 宿主 antigravity 不支持事件 %q", ErrUnsupportedHookTarget, eventName)
@@ -198,21 +208,34 @@ func isAntigravityEditTool(name string) bool {
 }
 
 func antigravityModelReply(body antigravityEventBody) string {
-	if strings.TrimSpace(body.Response) != "" {
-		return body.Response
-	}
+	reply, _ := antigravityModelReplyWithStep(body)
+	return reply
+}
+
+func antigravityModelReplyWithStep(body antigravityEventBody) (string, int) {
 	limit, ok := antigravityInvocationNum(body.InitialNumSteps)
+	if strings.TrimSpace(body.Response) != "" {
+		if ok && limit > 0 {
+			return body.Response, limit
+		}
+		return body.Response, 0
+	}
 	path := strings.TrimSpace(body.TranscriptPath)
 	if !ok || path == "" {
-		return ""
+		return "", 0
 	}
-	return antigravityPlannerContent(path, limit, body.LastUserInput)
+	return antigravityPlannerContentWithStep(path, limit, body.LastUserInput)
 }
 
 func antigravityPlannerContent(path string, maxStep int, expectedUserInput string) string {
+	reply, _ := antigravityPlannerContentWithStep(path, maxStep, expectedUserInput)
+	return reply
+}
+
+func antigravityPlannerContentWithStep(path string, maxStep int, expectedUserInput string) (string, int) {
 	file, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	defer file.Close()
 
@@ -238,7 +261,7 @@ func antigravityPlannerContent(path string, maxStep int, expectedUserInput strin
 		steps = append(steps, step)
 	}
 	if scanner.Err() != nil {
-		return ""
+		return "", 0
 	}
 
 	// 找到不大于 maxStep 的最后一个用户输入边界，防止把上一轮旧回复串入当前尚未回复的新轮
@@ -253,10 +276,10 @@ func antigravityPlannerContent(path string, maxStep int, expectedUserInput strin
 		}
 	}
 	if minUserStep < 0 {
-		return ""
+		return "", 0
 	}
 	if strings.TrimSpace(expectedUserInput) != "" && (lastUserContent == "" || lastUserContent != strings.TrimSpace(expectedUserInput)) {
-		return ""
+		return "", 0
 	}
 
 	latest := ""
@@ -276,7 +299,10 @@ func antigravityPlannerContent(path string, maxStep int, expectedUserInput strin
 			latest = step.Content
 		}
 	}
-	return latest
+	if latest == "" {
+		return "", 0
+	}
+	return latest, latestIdx
 }
 
 func antigravityInvocationNum(raw json.RawMessage) (int, bool) {
@@ -293,6 +319,39 @@ func antigravityInvocationNum(raw json.RawMessage) (int, bool) {
 		return int(f), true
 	}
 	return 0, false
+}
+
+func antigravitySubmitStepBound(body antigravityEventBody) (int, bool) {
+	if limit, ok := antigravityInvocationNum(body.InitialNumSteps); ok && limit > 0 {
+		return limit, true
+	}
+	path := strings.TrimSpace(body.TranscriptPath)
+	if path == "" {
+		return 0, false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	maxIdx := 0
+	found := false
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var step struct {
+			StepIndex int `json:"step_index"`
+		}
+		if json.Unmarshal(line, &step) == nil && step.StepIndex > maxIdx {
+			maxIdx = step.StepIndex
+			found = true
+		}
+	}
+	return maxIdx, found && maxIdx > 0
 }
 
 func extractAntigravityTarget(args map[string]any) string {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -119,7 +120,7 @@ func TestVerifyG01CommitSnapshotIsolation(t *testing.T) {
 	}
 
 	// Use snapshot helper directly + runDynamicTestsWithOutcome & guard audit
-	snapClean, cleanupClean, err := prepareCommitSnapshot(dir, cleanCommit)
+	snapClean, _, cleanupClean, err := prepareCommitSnapshot(dir, cleanCommit)
 	if err != nil {
 		t.Fatalf("prepareCommitSnapshot(clean) 失败: %v", err)
 	}
@@ -130,7 +131,7 @@ func TestVerifyG01CommitSnapshotIsolation(t *testing.T) {
 	}
 
 	// Invalid commit must error
-	if _, _, err := prepareCommitSnapshot(dir, "0000000000000000000000000000000000000000"); err == nil {
+	if _, _, _, err := prepareCommitSnapshot(dir, "0000000000000000000000000000000000000000"); err == nil {
 		t.Fatalf("不存在的 commit SHA 应返回错误")
 	}
 
@@ -653,5 +654,487 @@ func TestVerifyCmdPropagatesFailureExitCode(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "[FAIL] 单元测试执行失败") {
 		t.Fatalf("verify.cmd 应输出失败标识，实际输出:\n%s", out)
+	}
+}
+
+func TestVerifyG02StagedReportUsesLockedTreeSnapshot(t *testing.T) {
+	dir, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nconst marker = \"BASE_V0\"\n"), 0644)
+
+	if runtime.GOOS == "windows" {
+		script := fmt.Sprintf("@echo off\r\necho package main> \"%s\"\r\necho const marker = \"LIVE_MUTATED_V2\">> \"%s\"\r\ngit -C \"%s\" add app.go\r\nexit /b 0\r\n",
+			filepath.Join(dir, "app.go"),
+			filepath.Join(dir, "app.go"),
+			dir,
+		)
+		if err := os.WriteFile(filepath.Join(dir, "verify.cmd"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		script := fmt.Sprintf("#!/usr/bin/env bash\nset -e\ncat <<'EOF' > \"%s\"\npackage main\nconst marker = \"LIVE_MUTATED_V2\"\nEOF\ngit -C \"%s\" add app.go\nexit 0\n",
+			filepath.Join(dir, "app.go"),
+			dir,
+		)
+		if err := os.WriteFile(filepath.Join(dir, "verify.sh"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runFixesGit(t, dir, "add", ".")
+	runFixesGit(t, dir, "commit", "-m", "base")
+
+	// 暂存包含 SNAP_V1 的快照改动
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nconst marker = \"SNAP_V1\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runFixesGit(t, dir, "add", "app.go")
+
+	oldCommit := flagVerifyCommit
+	oldStaged := flagStaged
+	oldStrict := flagStrict
+	oldSkipGuard := flagSkipGuard
+	oldReport := flagReport
+	defer func() {
+		flagVerifyCommit = oldCommit
+		flagStaged = oldStaged
+		flagStrict = oldStrict
+		flagSkipGuard = oldSkipGuard
+		flagReport = oldReport
+	}()
+
+	flagVerifyCommit = ""
+	flagStaged = true
+	flagStrict = false
+	flagSkipGuard = false
+	flagReport = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err != nil {
+		t.Fatalf("verify --staged --report 执行失败: %v", err)
+	}
+
+	reviewsDir := filepath.Join(dir, ".ai-memory", "reviews")
+	entries, err := os.ReadDir(reviewsDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("预期生成审查报告，实际 err=%v count=%d", err, len(entries))
+	}
+	rawHTML, err := os.ReadFile(filepath.Join(reviewsDir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlStr := string(rawHTML)
+	if !strings.Contains(htmlStr, "SNAP_V1") {
+		t.Fatalf("暂存区报告必须绑定并包含锁定快照内的 SNAP_V1")
+	}
+	if strings.Contains(htmlStr, "LIVE_MUTATED_V2") {
+		t.Fatalf("暂存区报告不应泄露自检执行期间被篡改的 LIVE_MUTATED_V2")
+	}
+}
+
+func TestVerifyG05ResumeDoesNotClearBreakerOnSkippedBranches(t *testing.T) {
+	dir, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc main() {}\n"), 0644)
+	runFixesGit(t, dir, "add", ".")
+	runFixesGit(t, dir, "commit", "-m", "base")
+
+	if _, err := recordVerifyFailureE(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordVerifyFailureE(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	oldCommit := flagVerifyCommit
+	oldStaged := flagStaged
+	oldStrict := flagStrict
+	oldSkipGuard := flagSkipGuard
+	oldReport := flagReport
+	oldResume := flagResumeAfterBreak
+	defer func() {
+		flagVerifyCommit = oldCommit
+		flagStaged = oldStaged
+		flagStrict = oldStrict
+		flagSkipGuard = oldSkipGuard
+		flagReport = oldReport
+		flagResumeAfterBreak = oldResume
+	}()
+
+	// 1. 空暂存区加 --resume-after-break 不得清零熔断计数，且不得打印 PASS 或返回 0
+	var outBuf bytes.Buffer
+	verifyCmd.SetOut(&outBuf)
+	defer verifyCmd.SetOut(nil)
+
+	flagVerifyCommit = ""
+	flagStaged = true
+	flagStrict = false
+	flagSkipGuard = false
+	flagReport = false
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err == nil {
+		t.Fatalf("熔断恢复态下空暂存分支必须返回错误而非成功退出")
+	}
+	if strings.Contains(outBuf.String(), "[PASS]") {
+		t.Fatalf("熔断未解除时不得输出 [PASS]，实际输出:\n%s", outBuf.String())
+	}
+	if st, err := verifyFailureStreakE(dir); err != nil || st != 2 {
+		t.Fatalf("空暂存 --resume-after-break 后熔断计数必须仍为 2，实际 got=%d err=%v", st, err)
+	}
+
+	// 2. [SKIP:NO_TOOLCHAIN] 跳过动态测试加 --resume-after-break 不得清零熔断计数，且不得输出 [PASS]
+	skipScriptName := "verify.sh"
+	skipScriptBody := "#!/usr/bin/env sh\necho \"[SKIP:NO_TOOLCHAIN]\"\nexit 3\n"
+	if runtime.GOOS == "windows" {
+		skipScriptName = "verify.cmd"
+		skipScriptBody = "@echo off\r\necho [SKIP:NO_TOOLCHAIN]\r\nexit /b 3\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, skipScriptName), []byte(skipScriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	outBuf.Reset()
+	flagStaged = false
+	flagSkipGuard = false
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err == nil {
+		t.Fatalf("熔断恢复态下跳过动态测试分支必须返回错误而非成功退出")
+	}
+	if strings.Contains(outBuf.String(), "[PASS]") {
+		t.Fatalf("熔断未解除时 [SKIP:NO_TOOLCHAIN] 分支不得输出 [PASS]，实际输出:\n%s", outBuf.String())
+	}
+	if st, err := verifyFailureStreakE(dir); err != nil || st != 2 {
+		t.Fatalf("跳过动态测试 --resume-after-break 后熔断计数必须仍为 2，实际 got=%d err=%v", st, err)
+	}
+
+	// 3. --skip-guard 跳过静态审计加 --resume-after-break 不得清零熔断计数，且不得输出 [PASS]
+	writeVerifyFixture(t, dir, true)
+	outBuf.Reset()
+	flagSkipGuard = true
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err == nil {
+		t.Fatalf("熔断恢复态下 --skip-guard 分支必须返回错误而非成功退出")
+	}
+	if strings.Contains(outBuf.String(), "[PASS]") {
+		t.Fatalf("熔断未解除时 --skip-guard 分支不得输出 [PASS]，实际输出:\n%s", outBuf.String())
+	}
+	if st, err := verifyFailureStreakE(dir); err != nil || st != 2 {
+		t.Fatalf("--skip-guard --resume-after-break 后熔断计数必须仍为 2，实际 got=%d err=%v", st, err)
+	}
+
+	// 4. 去掉 --resume-after-break 仍必须被熔断阻断
+	outBuf.Reset()
+	flagSkipGuard = false
+	flagResumeAfterBreak = false
+	if err := verifyCmd.RunE(verifyCmd, nil); err == nil || !strings.Contains(err.Error(), "两振熔断已开启") {
+		t.Fatalf("未完成真实全量恢复前应保持熔断阻断，实际 err=%v", err)
+	}
+
+	// 5. 静态审计与动态测试全部实际执行通过后，--resume-after-break 才清零熔断计数
+	outBuf.Reset()
+	flagSkipGuard = false
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err != nil {
+		t.Fatalf("完整静态+动态恢复验证应通过，实际 err=%v", err)
+	}
+	if !strings.Contains(outBuf.String(), "[PASS]") {
+		t.Fatalf("完整恢复通过后应输出 [PASS]，实际输出:\n%s", outBuf.String())
+	}
+	if st, err := verifyFailureStreakE(dir); err != nil || st != 0 {
+		t.Fatalf("完整恢复验证通过后熔断计数必须清零，实际 got=%d err=%v", st, err)
+	}
+}
+
+func TestCIE03ImmutableMergeBaseAndFrozenCommitReport(t *testing.T) {
+	dir, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc v() int { return 1 }\n"), 0644)
+	writeVerifyFixture(t, dir, true)
+	runFixesGit(t, dir, "add", ".")
+	runFixesGit(t, dir, "commit", "-m", "c1-base")
+	c1 := runFixesGit(t, dir, "rev-parse", "HEAD")
+
+	// 创建并推进 main 到 c3，使 feat 的 merge-base 仍固定在 c1
+	runFixesGit(t, dir, "branch", "-M", "main")
+	runFixesGit(t, dir, "checkout", "-b", "feat")
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc v() int { return 2 }\n"), 0644)
+	runFixesGit(t, dir, "add", "app.go")
+	runFixesGit(t, dir, "commit", "-m", "c2-feat")
+	c2 := runFixesGit(t, dir, "rev-parse", "HEAD")
+	c2Short := runFixesGit(t, dir, "rev-parse", "--short", c2)
+
+	runFixesGit(t, dir, "checkout", "main")
+	_ = os.WriteFile(filepath.Join(dir, "main_only.go"), []byte("package main\nfunc m() int { return 3 }\n"), 0644)
+	runFixesGit(t, dir, "add", "main_only.go")
+	runFixesGit(t, dir, "commit", "-m", "c3-main-advance")
+
+	runFixesGit(t, dir, "checkout", "feat")
+
+	// 1. GITHUB_BASE_REF=main 必须锚定不可变 merge-base (c1) 与 head (c2)，不得使用会移动的 "main"
+	t.Setenv("GITHUB_BASE_REF", "main")
+	t.Setenv("GITHUB_SHA", "")
+	t.Setenv("GITHUB_EVENT_BEFORE", "")
+	t.Setenv("CI_COMMIT_SHA", "")
+	t.Setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
+	t.Setenv("CI_COMMIT_BEFORE_SHA", "")
+
+	base, head, src := resolveCIDiffRange(dir, "", "")
+	if base != c1 || head != c2 {
+		t.Fatalf("PR CI 范围应锚定 merge-base=%s 与 head=%s，实际 base=%q head=%q src=%q", c1, c2, base, head, src)
+	}
+
+	// 2. 在 feat 前进到 c4 后，GITHUB_SHA 指向较早提交 c2 时，ciVerifyCmd 必须验证并报告 c2（而非当前 HEAD c4）
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc v() int { return 4 }\n"), 0644)
+	runFixesGit(t, dir, "add", "app.go")
+	runFixesGit(t, dir, "commit", "-m", "c4-feat-later")
+	c4Short := runFixesGit(t, dir, "rev-parse", "--short", "HEAD")
+
+	t.Setenv("GITHUB_BASE_REF", "")
+	t.Setenv("GITHUB_SHA", c2)
+
+	oldBase := flagCIBase
+	oldHead := flagCIHead
+	defer func() {
+		flagCIBase = oldBase
+		flagCIHead = oldHead
+	}()
+	flagCIBase = ""
+	flagCIHead = ""
+	if err := ciVerifyCmd.RunE(ciVerifyCmd, nil); err != nil {
+		t.Fatalf("GITHUB_SHA 指向历史提交时 ciVerifyCmd.RunE 不应失败: %v", err)
+	}
+
+	reviewsDir := filepath.Join(dir, ".ai-memory", "reviews")
+	entries, err := os.ReadDir(reviewsDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("ciVerifyCmd 应生成审查报告，实际 err=%v", err)
+	}
+	rawHTML, err := os.ReadFile(filepath.Join(reviewsDir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlStr := string(rawHTML)
+	if !strings.Contains(htmlStr, c2Short) {
+		t.Fatalf("CI 报告应记录 GITHUB_SHA 对应的短 Hash %s", c2Short)
+	}
+	if c4Short != c2Short && strings.Contains(htmlStr, c4Short) {
+		t.Fatalf("CI 报告不应误用漂移后的工作树 HEAD %s", c4Short)
+	}
+}
+
+func TestVerifyG02FrozenBaseTreeAndImmutableCommitRef(t *testing.T) {
+	// 1. --staged 验证期间如果 HEAD 被外部提交移动，报告 Diff 仍必须使用最初冻结的基线树
+	dir1, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir1, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir1, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir1, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir1, "app.go"), []byte("package main\nconst ver = \"BASE_V0\"\n"), 0644)
+	if runtime.GOOS == "windows" {
+		script := fmt.Sprintf("@echo off\r\necho package main> \"%s\"\r\necho const ver = \"SNAP_V1\">> \"%s\"\r\ngit -C \"%s\" add app.go\r\ngit -C \"%s\" commit -m \"moved-head\"\r\nexit /b 0\r\n",
+			filepath.Join(dir1, "app.go"),
+			filepath.Join(dir1, "app.go"),
+			dir1, dir1,
+		)
+		_ = os.WriteFile(filepath.Join(dir1, "verify.cmd"), []byte(script), 0755)
+	} else {
+		script := fmt.Sprintf("#!/usr/bin/env bash\nset -e\ncat <<'EOF' > \"%s\"\npackage main\nconst ver = \"SNAP_V1\"\nEOF\ngit -C \"%s\" add app.go\ngit -C \"%s\" commit -m \"moved-head\"\nexit 0\n",
+			filepath.Join(dir1, "app.go"), dir1, dir1,
+		)
+		_ = os.WriteFile(filepath.Join(dir1, "verify.sh"), []byte(script), 0755)
+	}
+	runFixesGit(t, dir1, "add", ".")
+	runFixesGit(t, dir1, "commit", "-m", "base")
+
+	_ = os.WriteFile(filepath.Join(dir1, "app.go"), []byte("package main\nconst ver = \"SNAP_V1\"\n"), 0644)
+	runFixesGit(t, dir1, "add", "app.go")
+
+	oldCommit, oldStaged, oldStrict, oldSkipGuard, oldReport := flagVerifyCommit, flagStaged, flagStrict, flagSkipGuard, flagReport
+	defer func() {
+		flagVerifyCommit, flagStaged, flagStrict, flagSkipGuard, flagReport = oldCommit, oldStaged, oldStrict, oldSkipGuard, oldReport
+	}()
+
+	flagVerifyCommit, flagStaged, flagStrict, flagSkipGuard, flagReport = "", true, false, false, true
+	if err := verifyCmd.RunE(verifyCmd, nil); err != nil {
+		t.Fatalf("--staged --report 执行失败: %v", err)
+	}
+	reviewsDir1 := filepath.Join(dir1, ".ai-memory", "reviews")
+	entries1, err := os.ReadDir(reviewsDir1)
+	if err != nil || len(entries1) == 0 {
+		t.Fatalf("未生成暂存报告: err=%v", err)
+	}
+	html1, _ := os.ReadFile(filepath.Join(reviewsDir1, entries1[0].Name()))
+	if !strings.Contains(string(html1), "SNAP_V1") || !strings.Contains(string(html1), "BASE_V0") {
+		t.Fatalf("HEAD 漂移后报告 Diff 仍应对比冻结的 BASE_V0 -> SNAP_V1，实际未包含预期差异")
+	}
+
+	// 2. --commit <branch> 验证期间如果分支引用被推进，报告仍必须对应原提交而非推进后的新提交
+	dir2, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir2, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir2, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir2, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir2, "svc.go"), []byte("package main\nconst tag = \"COMMIT_V1\"\n"), 0644)
+	// 创建后续将推进到的独立提交对象并重置分支回 c1
+	runFixesGit(t, dir2, "add", ".")
+	runFixesGit(t, dir2, "commit", "-m", "v1")
+	runFixesGit(t, dir2, "branch", "-M", "main")
+	c1Short := runFixesGit(t, dir2, "rev-parse", "--short", "main")
+
+	_ = os.WriteFile(filepath.Join(dir2, "svc.go"), []byte("package main\nconst tag = \"MOVED_BRANCH_V2\"\n"), 0644)
+	runFixesGit(t, dir2, "add", "svc.go")
+	runFixesGit(t, dir2, "commit", "-m", "v2")
+	c2Full := runFixesGit(t, dir2, "rev-parse", "HEAD")
+	c2Short := runFixesGit(t, dir2, "rev-parse", "--short", c2Full)
+	runFixesGit(t, dir2, "reset", "--hard", c1Short)
+
+	// 在 c1 中通过环境变量读取主仓路径和目标 SHA 后推进 refs/heads/main 到 c2Full，避免脚本内硬编码绝对路径或 c2Full/c2Short
+	t.Setenv("AGATE_TEST_MUTATE_REPO", dir2)
+	t.Setenv("AGATE_TEST_MUTATE_SHA", c2Full)
+	if runtime.GOOS == "windows" {
+		script := "@echo off\r\ngit -C \"%AGATE_TEST_MUTATE_REPO%\" update-ref refs/heads/main %AGATE_TEST_MUTATE_SHA%\r\nexit /b 0\r\n"
+		_ = os.WriteFile(filepath.Join(dir2, "verify.cmd"), []byte(script), 0755)
+	} else {
+		script := "#!/usr/bin/env bash\ngit -C \"$AGATE_TEST_MUTATE_REPO\" update-ref refs/heads/main \"$AGATE_TEST_MUTATE_SHA\"\n"
+		_ = os.WriteFile(filepath.Join(dir2, "verify.sh"), []byte(script), 0755)
+	}
+	runFixesGit(t, dir2, "add", ".")
+	runFixesGit(t, dir2, "commit", "--amend", "--no-edit")
+	c1AmendedShort := runFixesGit(t, dir2, "rev-parse", "--short", "HEAD")
+
+	flagVerifyCommit, flagStaged, flagStrict, flagSkipGuard, flagReport = "main", false, false, false, true
+	if err := verifyCmd.RunE(verifyCmd, nil); err != nil {
+		t.Fatalf("--commit main --report 执行失败: %v", err)
+	}
+	reviewsDir2 := filepath.Join(dir2, ".ai-memory", "reviews")
+	entries2, err := os.ReadDir(reviewsDir2)
+	if err != nil || len(entries2) == 0 {
+		t.Fatalf("未生成提交报告: err=%v", err)
+	}
+	html2Bytes, _ := os.ReadFile(filepath.Join(reviewsDir2, entries2[0].Name()))
+	html2 := string(html2Bytes)
+	if !strings.Contains(html2, c1AmendedShort) || !strings.Contains(html2, "COMMIT_V1") {
+		t.Fatalf("分支引用被推进后报告仍应绑定原提交 %s 与 COMMIT_V1", c1AmendedShort)
+	}
+	if strings.Contains(html2, "MOVED_BRANCH_V2") || (c2Short != c1AmendedShort && strings.Contains(html2, c2Short)) {
+		t.Fatalf("分支引用被推进后报告不得切换到新提交 %s / MOVED_BRANCH_V2", c2Short)
+	}
+}
+
+func TestCIE03PRBaseSHAAndHeadDirtyWorktreeIsolation(t *testing.T) {
+	dir, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc v() int { return 1 }\n"), 0644)
+	writeVerifyFixture(t, dir, true)
+	runFixesGit(t, dir, "add", ".")
+	runFixesGit(t, dir, "commit", "-m", "base-c1")
+	c1 := runFixesGit(t, dir, "rev-parse", "HEAD")
+	runFixesGit(t, dir, "branch", "-M", "main")
+
+	// 新建 feat 提交 c2，然后让 main 前进到 c3
+	runFixesGit(t, dir, "checkout", "-b", "feat")
+	_ = os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\nfunc v() int { return 2 }\n"), 0644)
+	runFixesGit(t, dir, "add", "app.go")
+	runFixesGit(t, dir, "commit", "-m", "feat-c2")
+	c2 := runFixesGit(t, dir, "rev-parse", "HEAD")
+
+	// 将不可变 PR 基线写入 GITHUB_EVENT_PATH，同时清掉或污染 GITHUB_BASE_REF 验证优先使用事件 SHA
+	eventPath := filepath.Join(t.TempDir(), "event.json")
+	_ = os.WriteFile(eventPath, []byte(fmt.Sprintf(`{"pull_request":{"base":{"sha":%q},"head":{"sha":%q}}}`, c1, c2)), 0644)
+	t.Setenv("GITHUB_EVENT_PATH", eventPath)
+	t.Setenv("GITHUB_PR_BASE_SHA", "")
+	t.Setenv("GITHUB_PR_HEAD_SHA", "")
+	t.Setenv("GITHUB_BASE_REF", "nonexistent-branch")
+	t.Setenv("GITHUB_SHA", "")
+	t.Setenv("CI_COMMIT_SHA", "")
+	t.Setenv("GITHUB_EVENT_BEFORE", "")
+	t.Setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
+	t.Setenv("CI_COMMIT_BEFORE_SHA", "")
+
+	base, head, _ := resolveCIDiffRange(dir, "", "")
+	if base != c1 || head != c2 {
+		t.Fatalf("应优先使用 GITHUB_EVENT_PATH 中的不可变 PR SHA: want=(%s,%s), got=(%s,%s)", c1, c2, base, head)
+	}
+
+	// 2. CI 目标恰好等于当前 HEAD，而工作树存在未提交脏文件（debugger;）时，必须隔离校验 HEAD 提交而非工作树
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("GITHUB_SHA", c2)
+	_ = os.WriteFile(filepath.Join(dir, "dirty.js"), []byte("debugger;\n"), 0644)
+
+	oldBase, oldHead := flagCIBase, flagCIHead
+	defer func() { flagCIBase, flagCIHead = oldBase, oldHead }()
+	flagCIBase, flagCIHead = "", ""
+	if err := ciVerifyCmd.RunE(ciVerifyCmd, nil); err != nil {
+		t.Fatalf("CI 目标等于 HEAD 时必须验证干净的 HEAD 提交快照而非未提交脏工作树，实际失败: %v", err)
+	}
+
+	// 3. 当 CI 环境变量给出不可解析的目标提交时，必须报错阻断，严禁回退验证工作树
+	t.Setenv("GITHUB_SHA", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	if err := ciVerifyCmd.RunE(ciVerifyCmd, nil); err == nil || !strings.Contains(err.Error(), "拒绝回退至当前工作树") {
+		t.Fatalf("GITHUB_SHA 指向不存在提交时应报错阻断并拒绝回退工作树，实际 err=%v", err)
+	}
+	t.Setenv("GITHUB_SHA", "")
+	t.Setenv("CI_COMMIT_SHA", "cafebabecafebabecafebabecafebabecafebabe")
+	if err := ciVerifyCmd.RunE(ciVerifyCmd, nil); err == nil || !strings.Contains(err.Error(), "拒绝回退至当前工作树") {
+		t.Fatalf("CI_COMMIT_SHA 指向不存在提交时应报错阻断并拒绝回退工作树，实际 err=%v", err)
+	}
+}
+
+func TestTaskDoneE02MessagesForPartialAndSkippedModes(t *testing.T) {
+	t.Setenv("AGATE_SESSION_ID", "test-e02-session")
+	// 1. --skip-verify 归档不得输出“具备正式上线/合并条件”
+	dir1, _ := initFixesGitRepo(t)
+	_ = os.MkdirAll(filepath.Join(dir1, ".git", "info"), 0755)
+	_ = os.WriteFile(filepath.Join(dir1, ".git", "info", "exclude"), []byte("TASK.md\n.ai-memory/\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir1, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir1, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir1, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	if _, _, err := relay.ClaimTaskWithRole(dir1, "codex", relay.RoleDev, false); err != nil {
+		t.Fatal(err)
+	}
+	var out1 bytes.Buffer
+	taskDoneCmd.SetOut(&out1)
+	defer taskDoneCmd.SetOut(nil)
+
+	oldAgent, oldRole, oldNote, oldSkip, oldForce := flagTaskAgent, flagTaskRole, flagTaskNote, flagTaskSkipVerify, flagTaskForce
+	defer func() {
+		flagTaskAgent, flagTaskRole, flagTaskNote, flagTaskSkipVerify, flagTaskForce = oldAgent, oldRole, oldNote, oldSkip, oldForce
+		if f := taskDoneCmd.Flags().Lookup("agent"); f != nil {
+			f.Changed = false
+		}
+	}()
+
+	_ = taskDoneCmd.Flags().Set("agent", "codex")
+	flagTaskAgent, flagTaskRole, flagTaskNote, flagTaskSkipVerify, flagTaskForce = "codex", relay.RoleDev, "应急归档", true, false
+	if err := taskDoneCmd.RunE(taskDoneCmd, nil); err != nil {
+		t.Fatalf("task done --skip-verify 失败: %v", err)
+	}
+	msg1 := out1.String()
+	if !strings.Contains(msg1, "SKIPPED") || !strings.Contains(msg1, "不具备正式上线/合并条件") {
+		t.Fatalf("task done --skip-verify 输出应明确警示不具备上线/合并条件，实际:\n%s", msg1)
+	}
+
+	// 2. 无测试套件（static_only）归档不得输出“已具备正式上线/合并条件”
+	dir2, _ := initFixesGitRepo(t)
+	_ = os.MkdirAll(filepath.Join(dir2, ".git", "info"), 0755)
+	_ = os.WriteFile(filepath.Join(dir2, ".git", "info", "exclude"), []byte("TASK.md\n.ai-memory/\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir2, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir2, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir2, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	if _, _, err := relay.ClaimTaskWithRole(dir2, "codex", relay.RoleDev, false); err != nil {
+		t.Fatal(err)
+	}
+	var out2 bytes.Buffer
+	taskDoneCmd.SetOut(&out2)
+	flagTaskAgent, flagTaskRole, flagTaskNote, flagTaskSkipVerify, flagTaskForce = "codex", relay.RoleDev, "纯静态归档", false, false
+	if err := taskDoneCmd.RunE(taskDoneCmd, nil); err != nil {
+		t.Fatalf("task done static_only 失败: %v", err)
+	}
+	msg2 := out2.String()
+	if !strings.Contains(msg2, "PARTIAL") || !strings.Contains(msg2, "不可仅凭本次归档判定具备正式上线/合并条件") {
+		t.Fatalf("task done static_only 输出应明确标示 PARTIAL 且禁止宣称可上线，实际:\n%s", msg2)
 	}
 }

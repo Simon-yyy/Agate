@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,8 +16,8 @@ import (
 // DefaultLeaseDuration 默认任务租约超时时间（2 小时防死锁）
 const DefaultLeaseDuration = 2 * time.Hour
 
-const lockTransitionTimeout = 5 * time.Second
-const lockTransitionStaleAfter = 30 * time.Second
+var lockTransitionTimeout = 5 * time.Second
+var lockTransitionStaleAfter = 30 * time.Second
 
 var transitionSeq uint64
 
@@ -102,16 +103,14 @@ func acquireLockTransitionGuard(rootDir string) (func(), error) {
 				}
 				return nil, fmt.Errorf("关闭任务锁过渡文件失败: %w", closeErr)
 			}
-			releaseOS()
+			var once sync.Once
 			return func() {
-				// 在系统级互斥锁保护下核验令牌并移除，杜绝判断代次与删除之间误删继任者锁
-				relOS, relErr := acquireOSFileMutex(mutexPath, lockTransitionTimeout)
-				if relErr == nil {
-					defer relOS()
-				}
-				if cur, readErr := os.ReadFile(guardPath); readErr == nil && string(cur) == token {
-					_ = os.Remove(guardPath)
-				}
+				once.Do(func() {
+					defer releaseOS()
+					if cur, readErr := os.ReadFile(guardPath); readErr == nil && string(cur) == token {
+						_ = os.Remove(guardPath)
+					}
+				})
 			}, nil
 		}
 		if !os.IsExist(err) {
@@ -185,7 +184,7 @@ func acquireLockLocked(rootDir string, taskId, agent, role string, lease time.Du
 				return nil, fmt.Errorf("任务当前正被 [%s] 锁定施工 (租约至 %s)。请等待其交接或使用 --force 强制认领",
 					currentLock.OwnerAgent, currentLock.ExpiresAt.Format("15:04:05"))
 			}
-			if currentLock.SessionId != "" && currentSessionId != "" && currentLock.SessionId != currentSessionId {
+			if currentLock.SessionId != "" && currentLock.SessionId != currentSessionId {
 				return nil, fmt.Errorf("任务当前正被同一工具 [%s] 的另一会话 (%s) 锁定施工，请等待其交接或使用 --force",
 					currentLock.OwnerAgent, currentLock.SessionId)
 			}
@@ -242,7 +241,7 @@ func releaseLockLocked(rootDir string, agent string, force bool) error {
 			return fmt.Errorf("无权释放由 [%s] 持有的任务锁 (请使用 --force 强制释放)", lock.OwnerAgent)
 		}
 		currentSessionId := DetectCurrentSessionId()
-		if lock.SessionId != "" && currentSessionId != "" && lock.SessionId != currentSessionId {
+		if lock.SessionId != "" && lock.SessionId != currentSessionId {
 			return fmt.Errorf("任务当前正被同一工具 [%s] 的另一会话 (%s) 锁定施工，请等待其交接或使用 --force",
 				lock.OwnerAgent, lock.SessionId)
 		}

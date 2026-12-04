@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"html/template"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,7 +40,7 @@ type ReportData struct {
 	GeneratedAt    string
 	GitBranch      string
 	GitCommit      string
-	Status         string // "PASS" or "FAIL"
+	Status         string // "PASS", "PARTIAL", or "FAIL"
 	TotalDuration  string
 	TaskContent    string
 	ContextContent string
@@ -64,9 +66,14 @@ type ReportData struct {
 
 // ReportOptions 导出选项
 type ReportOptions struct {
-	RootDir        string
-	OutputFile     string // 可选，若为空则自动输出至 .ai-memory/reviews/
-	Staged         bool
+	RootDir           string
+	OutputFile        string // 可选，若为空则自动输出至 .ai-memory/reviews/
+	Staged            bool
+	StagedBaseTreeOID string // 可选，锁定 --staged 验证时的基线树 OID
+	StagedTreeOID     string // 可选，锁定 --staged 验证时的固定 Git Tree OID
+	CommitRef      string // 可选，锁定 --commit 验证时的指定 Git 提交引用
+	GitBranch      string // 可选，冻结报告生成前的 Git 分支名
+	GitCommit      string // 可选，冻结报告生成前的 Git 短 Hash
 	SkipGuard      bool
 	Shareable      bool // 可分享 / CI 产物模式：限制私有看板原文与超长日志
 	TestOutput     string
@@ -92,10 +99,144 @@ type ReportOptions struct {
 const maxShareableDiffLines = 600
 const maxReportTestLogLines = 300
 
-func isSensitiveDiffFile(diffHeader string) bool {
-	lower := strings.ToLower(diffHeader)
+func unquoteDiffPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		if unquoted, err := strconv.Unquote(p); err == nil {
+			p = unquoted
+		}
+	}
+	return strings.TrimSpace(p)
+}
+
+func splitQuotedPrefix(s string) (token string, rest string) {
+	if !strings.HasPrefix(s, `"`) {
+		return "", s
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			return s[:i+1], strings.TrimSpace(s[i+1:])
+		}
+	}
+	return s, ""
+}
+
+func parseGitDiffHeaderPair(rest string) []string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return nil
+	}
+	if strings.HasPrefix(rest, `"`) {
+		first, rem := splitQuotedPrefix(rest)
+		if rem != "" {
+			return []string{first, rem}
+		}
+		return []string{first}
+	}
+	if idx := strings.Index(rest, ` "b/`); idx >= 0 {
+		return []string{rest[:idx], rest[idx+1:]}
+	}
+	if idx := strings.Index(rest, " b/"); idx >= 0 {
+		return []string{rest[:idx], rest[idx+1:]}
+	}
+	return []string{rest}
+}
+
+func extractDiffHeaderPaths(sec []string) []string {
+	var paths []string
+	for _, rawLine := range sec {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "@@") {
+			break
+		}
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			paths = append(paths, parseGitDiffHeaderPair(strings.TrimPrefix(line, "diff --git "))...)
+		case strings.HasPrefix(line, "rename from "):
+			paths = append(paths, strings.TrimPrefix(line, "rename from "))
+		case strings.HasPrefix(line, "rename to "):
+			paths = append(paths, strings.TrimPrefix(line, "rename to "))
+		case strings.HasPrefix(line, "copy from "):
+			paths = append(paths, strings.TrimPrefix(line, "copy from "))
+		case strings.HasPrefix(line, "copy to "):
+			paths = append(paths, strings.TrimPrefix(line, "copy to "))
+		case strings.HasPrefix(line, "--- "):
+			p := strings.SplitN(strings.TrimPrefix(line, "--- "), "\t", 2)[0]
+			paths = append(paths, p)
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.SplitN(strings.TrimPrefix(line, "+++ "), "\t", 2)[0]
+			paths = append(paths, p)
+		case strings.HasPrefix(line, "Binary files ") && strings.HasSuffix(line, " differ"):
+			body := strings.TrimSuffix(strings.TrimPrefix(line, "Binary files "), " differ")
+			if parts := strings.SplitN(body, " and ", 2); len(parts) == 2 {
+				paths = append(paths, parts[0], parts[1])
+			}
+		}
+	}
+	return paths
+}
+
+func isSensitiveDiffPath(rawPath string) bool {
+	p := strings.ReplaceAll(unquoteDiffPath(rawPath), "\\", "/")
+	if p == "" || p == "/dev/null" {
+		return false
+	}
+	if strings.HasPrefix(p, "a/") {
+		p = strings.TrimPrefix(p, "a/")
+	} else if strings.HasPrefix(p, "b/") {
+		p = strings.TrimPrefix(p, "b/")
+	}
+	norm := strings.ToLower(path.Clean(p))
+	if norm == "." || norm == "/" || norm == "/dev/null" {
+		return false
+	}
+	base := path.Base(norm)
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		switch base {
+		case ".env.example", ".env.sample", ".env.template":
+			return false
+		default:
+			return true
+		}
+	}
+	if norm == ".agate/config.local.toml" || strings.HasSuffix(norm, "/.agate/config.local.toml") {
+		return true
+	}
+	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".agate.bak") {
+		return true
+	}
+	if strings.Contains(base, "id_rsa") || strings.Contains(base, "id_ed25519") {
+		return true
+	}
+	return false
+}
+
+// isSensitiveDiffSection 逐路径核验 Diff 文件头（含 diff --git、rename/copy、---/+++），任一路径命中敏感规则即整节抑制。
+func isSensitiveDiffSection(sec []string) bool {
+	paths := extractDiffHeaderPaths(sec)
+	if len(paths) > 0 {
+		for _, p := range paths {
+			if isSensitiveDiffPath(p) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(sec) == 0 {
+		return false
+	}
+	lower := strings.ToLower(sec[0])
 	for _, pat := range []string{".env", ".agate/config.local.toml", ".pem", ".key", "id_rsa", "id_ed25519", ".agate.bak"} {
-		if strings.Contains(lower, pat) && !strings.Contains(lower, ".env.example") && !strings.Contains(lower, ".env.sample") && !strings.Contains(lower, ".env.template") {
+		if strings.Contains(lower, pat) {
 			return true
 		}
 	}
@@ -125,7 +266,7 @@ func ParseDiffLines(rawDiff string) []DiffLine {
 			continue
 		}
 		header := sec[0]
-		if strings.HasPrefix(header, "diff --git") && isSensitiveDiffFile(header) {
+		if strings.HasPrefix(header, "diff --git") && isSensitiveDiffSection(sec) {
 			lines = append(lines, DiffLine{
 				Type:    "file",
 				Content: guard.MaskSensitiveText(header),
@@ -239,7 +380,7 @@ func RenderHTML(data *ReportData) (string, error) {
 	return guard.MaskSensitiveText(buf.String()), nil
 }
 
-func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string) {
+func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string, bool) {
 	inGitRepo := false
 	if _, err := git.GetGitCommonDir(root); err == nil {
 		inGitRepo = true
@@ -247,7 +388,7 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string) {
 		inGitRepo = true
 	}
 	if !inGitRepo {
-		return nil, "Git 不可用（当前目录非 Git 仓库）", "当前目录不是有效的 Git 仓库，未采集代码变更 Diff"
+		return nil, "Git 不可用（当前目录非 Git 仓库）", "当前目录不是有效的 Git 仓库，未采集代码变更 Diff", false
 	}
 
 	if strings.TrimSpace(opts.DiffBase) != "" && strings.TrimSpace(opts.DiffHead) != "" {
@@ -257,9 +398,47 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string) {
 			src = fmt.Sprintf("CI 范围 (%s..%s)", opts.DiffBase, opts.DiffHead)
 		}
 		if err != nil {
-			return nil, src, err.Error()
+			return nil, src, err.Error(), true
 		}
-		return ParseDiffLines(raw), src, ""
+		return ParseDiffLines(raw), src, "", false
+	}
+
+	if strings.TrimSpace(opts.CommitRef) != "" {
+		raw, shortSHA, err := git.GetGitCommitDiff(opts.CommitRef, root)
+		src := opts.DiffSource
+		if src == "" {
+			label := shortSHA
+			if label == "" {
+				label = strings.TrimSpace(opts.CommitRef)
+			}
+			src = fmt.Sprintf("提交快照 (%s)", label)
+		}
+		if err != nil {
+			return nil, src, err.Error(), true
+		}
+		return ParseDiffLines(raw), src, "", false
+	}
+
+	if strings.TrimSpace(opts.StagedTreeOID) != "" {
+		var raw string
+		var err error
+		if strings.TrimSpace(opts.StagedBaseTreeOID) != "" {
+			raw, err = git.GetGitDiffBetweenTrees(opts.StagedBaseTreeOID, opts.StagedTreeOID, root)
+		} else {
+			raw, err = git.GetGitDiffToTree(opts.StagedTreeOID, root)
+		}
+		src := opts.DiffSource
+		if src == "" {
+			shortOID := strings.TrimSpace(opts.StagedTreeOID)
+			if len(shortOID) > 12 {
+				shortOID = shortOID[:12]
+			}
+			src = fmt.Sprintf("暂存区快照 (%s)", shortOID)
+		}
+		if err != nil {
+			return nil, src, err.Error(), true
+		}
+		return ParseDiffLines(raw), src, "", false
 	}
 
 	src := opts.DiffSource
@@ -272,9 +451,9 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string) {
 	}
 	raw, err := git.GetGitDiff(opts.Staged, root)
 	if err != nil {
-		return nil, src, err.Error()
+		return nil, src, err.Error(), true
 	}
-	return ParseDiffLines(raw), src, ""
+	return ParseDiffLines(raw), src, "", false
 }
 
 // BuildReport 自动化采集数据、脱敏、编译并安全原子输出 HTML 报告至目标路径
@@ -295,8 +474,18 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 	}
 	projectName := filepath.Base(absRoot)
 
-	// 1. 采集 Git 元数据
-	branch, commit, _ := git.GetGitMetadata(root)
+	// 1. 采集 Git 元数据（优先使用上游已锁定的快照元数据，避免测试期间工作树或 HEAD 漂移）
+	branch := strings.TrimSpace(opts.GitBranch)
+	commit := strings.TrimSpace(opts.GitCommit)
+	if branch == "" || commit == "" {
+		liveBranch, liveCommit, _ := git.GetGitMetadata(root)
+		if branch == "" {
+			branch = liveBranch
+		}
+		if commit == "" {
+			commit = liveCommit
+		}
+	}
 
 	// 2. 采集 TASK.md 与 contexts/context.md
 	taskContent := ""
@@ -366,7 +555,7 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 	}
 
 	// 4. 采集 Git Diff（严格区分非 Git 环境、采集失败与真实空差异）
-	diffLines, diffSource, diffError := resolveDiff(root, opts)
+	diffLines, diffSource, diffError, diffFailed := resolveDiff(root, opts)
 
 	// 5. 确定动态测试显式状态（严禁靠 TestOutput != "" 推断测试已执行）
 	dynamicStatus := strings.TrimSpace(opts.DynamicStatus)
@@ -386,14 +575,17 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		}
 	}
 
-	// 6. 判定最终综合状态
-	overallPass := !opts.ForceFail &&
-		staticStatus != CheckFailed && staticStatus != CheckBlocked &&
-		dynamicStatus != CheckFailed && dynamicStatus != CheckBlocked &&
-		!auditResult.HasErrors() && auditError == ""
+	// 6. 判定最终综合状态：唯有静态与动态检查均实际 PASS 且无失败/阻断/Diff 采集报错，方为 PASS；未失败但存在跳过或非 Git 降级项标为 PARTIAL
+	hasFailure := opts.ForceFail ||
+		staticStatus == CheckFailed || staticStatus == CheckBlocked ||
+		dynamicStatus == CheckFailed || dynamicStatus == CheckBlocked ||
+		auditResult.HasErrors() || auditError != "" ||
+		diffFailed
 	status := "PASS"
-	if !overallPass {
+	if hasFailure {
 		status = "FAIL"
+	} else if staticStatus != CheckPassed || dynamicStatus != CheckPassed || diffError != "" {
+		status = "PARTIAL"
 	}
 
 	duration := opts.Duration

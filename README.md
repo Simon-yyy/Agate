@@ -253,22 +253,22 @@ term_programs = ["example-ide"]
 agate verify
 
 # 进阶参数：
-agate verify --staged               # 仅定向审查 Git 暂存区固定索引快照（空暂存区快速返回；有暂存变更时执行完整定向审查）
-agate verify --commit <ref>         # 对指定 Git 提交检出隔离快照执行审计与测试（供 pre-push 绑定待推送提交）
+agate verify --staged               # 仅定向审查 Git 暂存区冻结树快照（冻结 HEAD^{tree}/空树与暂存树 OID 保证同源；空暂存区快速返回）
+agate verify --commit <ref>         # 对指定 Git 提交解析并绑定不可变 40 位 SHA 检出隔离快照执行审计与测试
 agate verify --strict               # 严格模式：未检测到自检脚本或测试套件时强制阻断交付
 agate verify --skip-guard           # 应急逃生模式：跳过 Phase 0 安全扫描，仅运行测试脚本
-agate verify --resume-after-break   # 人工确认排查修复后，解除两振硬熔断并重新执行验证
+agate verify --resume-after-break   # 人工确认排查修复后，解除两振硬熔断并重新执行完整静态+动态验证
 ```
 自检通过将输出 `[PASS]` 结果；如连续两次失败，AI 必须停手熔断交还主控权。
-在人工确认已修复后，使用 `agate verify --resume-after-break` 重新验证（唯有当次恢复验证通过后熔断计数才会清零）。
+在人工确认已修复后，使用 `agate verify --resume-after-break` 重新验证（唯有当次完整执行静态审计与动态测试并真正通过后，熔断计数才会清零；空暂存或跳过任一检查直接 `[FAIL]` 并保留熔断计数）。
 
 #### CI 与远程合并门禁
 
-仓库提供 `.github/workflows/agate.yml`，会在 Pull Request 和 `main` 分支推送时执行 `agate ci verify`，并上传可分享脱敏模式的 HTML 审查报告 Artifact；GitLab 项目可直接使用根目录的 `.gitlab-ci.yml`。请在 GitHub 仓库设置中将 `agate / Verify` 配置为 Required status check，才能把它作为远程合并门禁。
+仓库提供 `.github/workflows/agate.yml`，会在 Pull Request 和 `main` 分支推送时注入 `GITHUB_PR_BASE_SHA` / `GITHUB_PR_HEAD_SHA` 并执行 `agate ci verify`，同时上传可分享脱敏模式的 HTML 审查报告 Artifact；GitLab 项目可直接使用根目录的 `.gitlab-ci.yml`。请在 GitHub 仓库设置中将 `agate / Verify` 配置为 Required status check，才能把它作为远程合并门禁。
 
 本地 Hook 用于即时反馈，CI 用于远程最终裁决；即使本地绕过 Hook，未通过 CI 的 Pull Request 仍不能合并。
 
-CI 环境也可以直接运行（支持显式指定基线范围或自动读取 GitHub/GitLab CI 变量）：
+CI 环境也可以直接运行（优先采用显式范围与不可变 PR 事件基线 SHA，目标提交存在时始终通过 `--commit <head>` 隔离校验，若显式参数或 CI 环境变量指定了不可解析提交则报错阻断，严禁回退校验当前工作树）：
 
 ```bash
 agate ci verify [--base <ref>] [--head <ref>]
@@ -299,7 +299,7 @@ agate scan --write
 agate hook status
 agate hook native status
 
-# 手动重新挂载或卸载本地 Git 门禁（链式保留既有第三方钩子，卸载按元数据精准恢复，绝不删除用户自定义钩子）
+# 手动重新挂载或卸载本地 Git 门禁（pre-push 按目标远端 refs/remotes/<remote>/* 枚举提交且 rev-list 失败即阻断；链式保留既有第三方钩子，卸载先校验目标归属不覆盖用户后续新自定义钩子、待备份恢复成功后再调整 core.hooksPath）
 agate hook install
 agate hook uninstall
 
@@ -323,7 +323,7 @@ agate export -o review.html  # 指定自定义导出路径
 # 快捷预览最近一次生成的审查报告（若无则现场生成并打开）
 agate view
 
-# 在闭环自检时联动生成审查报告
+# 在闭环自检时联动生成审查报告（综合状态严格三分：Git Diff 采集失败判 FAIL，非 Git 缺失 Diff 或存在跳过检查判 PARTIAL，均严禁显示 PASS）
 agate verify --report
 ```
 
@@ -335,16 +335,16 @@ agate verify --report
 # 查看当前任务看板、执行状态、持锁人、交付物证与最近流转历史
 agate task status
 
-# 认领当前任务并抢占租约互斥锁（支持 --agent 自定义与 --role dev|test|ops 角色声明，自动生成 .ai-memory/sessions/active-role.md 会话角色卡）
+# 认领当前任务并抢占租约互斥锁（支持 --agent 自定义与 --role dev|test|ops 角色声明，自动生成 .ai-memory/sessions/active-role.md 会话角色卡；处于 HANDOVER_READY/BLOCKED 时非 --force 同样校验 next_agent/next_role，锁持有非空 session_id 时拒绝空会话调用方）
 agate task claim --role dev
 
-# 阶段完工并交接：先只读预检锁/角色/状态再自检、绑定代码快照摘要 (snapshot_digest)、编译 HTML 物证并指定下一接棒角色
+# 阶段完工并交接：先只读预检锁/角色/状态再自检、ComputeWorkspaceDigest 通过 git --no-optional-locks ls-files --stage -z 绑定工作区（含 vendor/、node_modules/ 与防环路符号链接真实目标），先写 .pending-review-* 并待写看板与释锁完成后再原子发布正式 HTML 物证（仅动态测试实际通过才清零熔断计数）
 agate task handover --to cursor --role dev --next-role test --note "阶段1鉴权核心已完成，单测绿灯"
 
 # 切换至新工具或新角色窗口后唤醒接棒：校验指定接棒人、角色身份与代码快照一致性，一键继承在途断点与接力四要素
 agate task resume --role test
 
-# 全量任务完工交付：先预检后执行最终全量自检门禁（ops 角色跳过复验时强制核验前序 HTML SHA-256 与 <meta name="agate-evidence"> 元数据签名）、事务核验基线后流转至 [DONE] 终态并释放互斥锁
+# 全量任务完工交付：先预检后执行最终全量自检门禁（ops 角色跳过复验时强制核验前序 HTML SHA-256 与 <meta name="agate-evidence"> 元数据签名）、事务核验基线、释放互斥锁后再原子发布正式 HTML，并按 verify_mode（reverified/reused/static_only/skipped）区分终态提示（跳验或纯静态绝不宣称可上线/合并）
 agate task done --role ops --note "全量需求已交付，集成测试通过"
 ```
 
