@@ -874,12 +874,8 @@ func TestCIE03ImmutableMergeBaseAndFrozenCommitReport(t *testing.T) {
 	runFixesGit(t, dir, "checkout", "feat")
 
 	// 1. GITHUB_BASE_REF=main 必须锚定不可变 merge-base (c1) 与 head (c2)，不得使用会移动的 "main"
+	clearCIEnv(t)
 	t.Setenv("GITHUB_BASE_REF", "main")
-	t.Setenv("GITHUB_SHA", "")
-	t.Setenv("GITHUB_EVENT_BEFORE", "")
-	t.Setenv("CI_COMMIT_SHA", "")
-	t.Setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
-	t.Setenv("CI_COMMIT_BEFORE_SHA", "")
 
 	base, head, src := resolveCIDiffRange(dir, "", "")
 	if base != c1 || head != c2 {
@@ -1042,17 +1038,11 @@ func TestCIE03PRBaseSHAAndHeadDirtyWorktreeIsolation(t *testing.T) {
 	c2 := runFixesGit(t, dir, "rev-parse", "HEAD")
 
 	// 将不可变 PR 基线写入 GITHUB_EVENT_PATH，同时清掉或污染 GITHUB_BASE_REF 验证优先使用事件 SHA
+	clearCIEnv(t)
 	eventPath := filepath.Join(t.TempDir(), "event.json")
 	_ = os.WriteFile(eventPath, []byte(fmt.Sprintf(`{"pull_request":{"base":{"sha":%q},"head":{"sha":%q}}}`, c1, c2)), 0644)
 	t.Setenv("GITHUB_EVENT_PATH", eventPath)
-	t.Setenv("GITHUB_PR_BASE_SHA", "")
-	t.Setenv("GITHUB_PR_HEAD_SHA", "")
 	t.Setenv("GITHUB_BASE_REF", "nonexistent-branch")
-	t.Setenv("GITHUB_SHA", "")
-	t.Setenv("CI_COMMIT_SHA", "")
-	t.Setenv("GITHUB_EVENT_BEFORE", "")
-	t.Setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
-	t.Setenv("CI_COMMIT_BEFORE_SHA", "")
 
 	base, head, _ := resolveCIDiffRange(dir, "", "")
 	if base != c1 || head != c2 {
