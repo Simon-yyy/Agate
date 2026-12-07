@@ -9,7 +9,7 @@
   - 环境变量、远程路径及受校验的 `AGATE_SESSION_CONTEXT` 可提供补充证据。通用 `TERM_PROGRAM=vscode` 和全局 `PATH` 中的工具只提供环境线索。
   - `AGATE_SESSION_CONTEXT` 最长 512 字节，校验版本、时间和 `src` 来源。允许的来源为 `terminal`、`ssh`、`extension`、`ide`、`ci`；缺少 `src`/`source` 字段时归一化为 `unknown` 并在仲裁与校验阶段同等降级拒绝。会话标识仅用于内部一致性校验，诊断输出会脱敏。
 - **隐形隔离与窗口级视图过滤 (Invisible Isolation & Per-Tool Workspace View)**: AI 私有状态（`.agents/`, `.gemini/`, `.cursorrules`, `TASK.md`, `MEMORY.md`, `.agate/config.local.toml` 及自定义未跟踪规则路径等）仅注册在本地 `.git/info/exclude`，严禁污染团队公共 `.gitignore` 与 Git 提交树；同时通过 `agate workspace` 在 `.ai-memory/workspaces/<target>.code-workspace` 生成窗口独立的规则过滤视图，在不修改 `.vscode/settings.json` 与物理规则文件的前提下实现同仓多工具窗口展示隔离（注：隐藏仅影响当前窗口展示，不代表停止客户端加载）。
-- **闭环自检与两振熔断**: 代码变更后强制执行 `agate verify`，两振未果强制退出交还主控权；`--resume-after-break` 仅在当次恢复自检真正完成静态审计与动态测试且通过后才清除 `.verify_streak` 计数，若跳过动态/静态检查、空暂存或再次失败则输出 `[FAIL]` 并继续维持熔断锁死。
+- **闭环自检与两振熔断**: 代码/脚本/配置/内嵌模板变更后强制执行 `agate verify` 全量自检，两振未果强制退出交还主控权；非严格且非熔断恢复状态下，若变更集 100% 为普通文档（按通用文档后缀匹配并排除 `internal/templates/`、`templates/`、`testdata/`、`fixtures/`、`.github/`、`.agate/` 及多父合并提交）或显式传入 `--static-only`，完整完成 Phase 0 静态审计后跳过全仓动态测试（报告标 `PARTIAL`，且严禁清零既有 `.verify_streak`）；`--resume-after-break` 仅在当次恢复自检真正完成静态审计与动态测试且通过后才清除 `.verify_streak` 计数，若跳过动态/静态检查、空暂存或再次失败则输出 `[FAIL]` 并继续维持熔断锁死。
 - **三层策略配置与安全单调收紧 (Three-Tier Config & Monotonic Tightening)**: 支持个人全局（`~/.agate/config.toml` 或 `AGATE_GLOBAL_CONFIG`）、团队项目级（`.agate/config.toml`）与本机私有（`.agate/config.local.toml`）三层配置合并；策略值在解析期通过 `NormalizeGuardPolicy` 统一规范化并拒绝非法配置；`UpsertProfile` 使用文件级互斥锁与原子替换防止并发覆盖；本机私有覆写对安全门禁（`guard.strict`、`hooks.install`、`guard.todo`、`guard.absolute_path`）强制执行“单调收紧（只升不降）”，严禁本机配置私自放宽团队安全红线。
 - **可选语义判断层（规划）**: Jev Skills 可为任务接力、失败分流与审查排序提供建议；其输出不具有授权效力，不能绕过 Agate 的安全扫描、测试、Git Hook 或 CI。
 
@@ -21,7 +21,7 @@
   - `agate prompt [<instruction>] [-s <scope>] [--no-dirty] [--json] [--hook]` 编译自然语言指令。`explicit` 表示锚定了目标；脏文件采集采用 `git --no-optional-locks status --porcelain=v1 -z` 兼容中文及转义路径。`--set-diagnosis <状态> --request-id <id> [--evidence <文本>]` 可单独登记诊断，并同步更新 `agate/requests/v2` 快照诊断状态。登记 `confirmed` 时，`--evidence` 需要说明现象与预期、位置与证据、因果、不确定项和方案依据。空指令或无效范围返回退出码 `2`。
   - `agate workspace [plan|apply|restore|open <target>]`: 预览、生成、清理或直接启动 `.ai-memory/workspaces/<target>.code-workspace` 独立窗口视图（支持 `-t` 逗号分隔多目标与显式空白参数拦截），托管文件写入 `agateManaged`/`agateTarget`/`agateDigest` 归属指纹，`apply`/`restore` 遇用户自建或手改文件时保留原文件并报冲突；过滤规则清单动态派生自 `pkg/agent` 注册表，对纯 CLI 工具（`codex`、`claude`）安全降级跳过，未知子命令返回用法错误退出码 `2`；
   - `agate isolate`: 注入本地私有排除规则（18 项默认隐形隔离清单，含 `.agate/config.local.toml`、`.env*` 与 `*.agate.bak`）；
-  - `agate verify [--staged] [--strict] [--skip-guard] [--report] [--resume-after-break] [--commit <ref>]`: 执行本地多级自检闭环，退出码严格约定：`0` 为 PASS，`1` 为 FAIL；`--staged` 同步冻结 `HEAD^{tree}`（或空树）与暂存区树 OID 保证策略、审计、测试与双树报告 Diff 严格同源；`--commit` 解析并锁定不可变 40 位提交 SHA 执行隔离快照验证（不受验证期间分支推进影响）；本地自检脚本仅在显式输出 `[SKIP:NO_TOOLCHAIN]` 且退出码 `3` 时在非严格模式下视为工具链缺失跳过（严格模式仍判失败）；连续失败 2 次触发 `.ai-memory/.verify_streak` 物理两振熔断（由 `.ai-memory/locks/verify-streak.lock` 串行化保护，Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试），后续运行须由人类显式传入 `--resume-after-break` 且当次完整执行静态+动态自检并通过方可解除熔断（跳过任一阶段或空暂存直接 FAIL 并保留计数）；支持 `--report` 自动生成 HTML 审查报告；
+  - `agate verify [--staged] [--strict] [--skip-guard] [--static-only] [--report] [--resume-after-break] [--commit <ref>]`: 执行本地多级自检闭环，退出码严格约定：`0` 为 PASS，`1` 为 FAIL，`2` 为用法错误（`--static-only` 与 `--strict`/`--skip-guard` 互斥）；`--staged` 同步冻结 `HEAD^{tree}`（或空树）与暂存区树 OID 保证策略、审计、测试与双树报告 Diff 严格同源；`--commit` 解析并锁定不可变 40 位提交 SHA 执行隔离快照验证（不受验证期间分支推进影响）；工作区/`--staged`/`--commit` 三模式下，当 `!strict`、非熔断恢复且变更集 100% 命中通用纯文档白名单（`.md`/`.markdown`/`.mdx`/`.txt`/`.rst`/`.adoc` 及 `LICENSE`/`NOTICE`/`AUTHORS`/`CHANGELOG`，且排除 `internal/templates/`、`templates/`、`testdata/`、`fixtures/`、`__fixtures__/`、`__snapshots__/`、`.github/`、`.gitlab/`、`.agate/` 及多父合并提交）或显式 `--static-only`（遇 `guard.strict=true` 阻断）时，完成 Phase 0 静态审计后跳过动态测试并保留既有 `.verify_streak`（报告标 `PARTIAL`）；本地自检脚本仅在显式输出 `[SKIP:NO_TOOLCHAIN]` 且退出码 `3` 时在非严格模式下视为工具链缺失跳过（严格模式仍判失败）；连续失败 2 次触发 `.ai-memory/.verify_streak` 物理两振熔断（由 `.ai-memory/locks/verify-streak.lock` 串行化保护，Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试），后续运行须由人类显式传入 `--resume-after-break` 且当次完整执行静态+动态自检并通过方可解除熔断（跳过任一阶段或空暂存直接 FAIL 并保留计数）；支持 `--report` 自动生成 HTML 审查报告；
   - `agate ci verify [--base <ref>] [--head <ref>]`: CI/远程合并门禁入口，固定启用严格校验、可分享脱敏模式与 HTML 审查报告；优先采用不可变 PR 基线 SHA（`GITHUB_PR_BASE_SHA`、`GITHUB_EVENT_PATH` PR 事件负载、合并提交首父提交 `head^1`），次选 `GITHUB_BASE_REF`、`GITHUB_EVENT_BEFORE`、GitLab CI 变量或 `HEAD~1..HEAD`；`head` 有效时始终通过 `--commit <head>` 隔离校验，当显式 `--head` 或 CI 环境变量（`CI_COMMIT_SHA`/`GITHUB_SHA`/`GITHUB_PR_HEAD_SHA`/事件负载）指定的提交无法解析时直接报错阻断，严禁回退校验当前工作树；
   - `agate export [-o <path>] [--open] [--staged]`: 汇聚已脱敏安全审计、Diff 对比、任务与自检日志，以四态检查结论（`passed`/`failed`/`blocked`/`skipped`）与 `DiffError` 显式区分采集失败与空差异（综合状态严格三分：Git 仓库内 Diff 采集报错直接判 `FAIL`；非 Git 仓库缺失 Diff 或存在跳过检查判 `PARTIAL`，两者均禁止输出 `PASS`；未执行动态测试时显式标记为“未执行动态测试”），编译自包含单文件 HTML 审查报告；
   - `agate view`: 在系统默认浏览器中安全预览最新生成的 HTML 审查报告（Windows 下通过 `rundll32 url.dll,FileProtocolHandler` 启动，避免 `cmd.exe` 元字符注入风险）；
@@ -43,7 +43,8 @@
   - `pkg/guard` 预热忽略缓存时通过 `git ls-files --others -i --exclude-standard --directory` 仅将以 `/` 结尾的整目录忽略项写入 `ignoredDirs`，防止目录内单个被忽略普通文件污染父目录导致新创建的未跟踪违规文件漏检；
   - 全量审计与 `--staged` 暂存区基于固定 Git Tree OID 索引快照审计（含双地图暂存校验、不回退工作树）统一覆盖 7 大卡口（含 `vendor/` 纯净度、`.env.*` 与 `*.agate.bak` 拦截），支持 `.agate/config.toml` 的 `guard.large_file_mb`、`guard.todo`（`warning`/`error`/`off`）、`guard.absolute_path`（`error`/`warning`/`off`）策略配置，且 `MaskSensitiveText` 在构造期即完成多行 PEM 私钥块与常见引号密钥脱敏。
 - **自举验证契约**:
-  - 项目根目录具备 `verify.cmd` / `verify.sh`，优先保障本地验证开箱即走。
+  - 项目根目录具备 `verify.cmd` / `verify.sh`，严格透传 `go test` 与 `go build` 退出码，优先保障本地验证开箱即走；
+  - 涉及临时 Git 仓库与 `agate ci verify` 的单元测试（如 `cmd/ci_test.go`、`cmd/fixes_test.go`、`pkg/relay/fixes_test.go`、`pkg/git/*_test.go`）必须隔离宿主机全局 Git 配置（`GIT_CONFIG_GLOBAL`/`core.hooksPath`）并清空 9 项 CI 环境变量（`clearCIEnv`），防止 GitHub Actions / GitLab CI Runner 注入的 `GITHUB_SHA` 等环境变量泄漏导致误败。
 - **开放式规则分发与并存契约**:
   - 目标选择顺序为显式 `-t`、有效配置中的 `agent.targets`、当前环境中可确定的工具。识别结果未知或冲突时，`init` 停止自动分发并提示用 `-t`，已有规则入口仅作为选择线索。显式的 `-t all` 选择全部内置分发目标和已声明的自定义工具。
   - 全局规约按执行用户家目录依次查找 `~/.agate/rules.md`、`~/.config/agate/rules.md`、`~/my_skills/SKILL.md`、`~/.gemini/config/SKILL.md`，使用第一个命中的规约文件。命中文件但无法读取时初始化终止。未找到时使用二进制内置正文。服务器按运行 Agate 的账号查找。检测到旧版内容时，差异提示供用户复核。
@@ -77,7 +78,7 @@
   - Windows 环境优先尝试软链接，权限受限时优雅降级为物理拷贝（`CopyFile`），非 Windows 相对路径软链自动计算相对于目标父目录的路径；
   - 换行符与 Frontmatter 解析原生兼容 CRLF/LF，防御边界截断漂移；
   - `scripts/archive.ps1` 与 `scripts/archive.sh` 读取 `cmd/root.go` 中的版本，生成 Windows amd64、Linux amd64、macOS amd64 和 macOS arm64 的零 CGO 归档。输出位于 `bin/v<version>/`，Windows 脚本同时刷新 `bin/agate.exe`。
-  - 归档和本机安装分别核验。Windows 可用 `Get-Command agate,agate-hooks` 查实际路径，分别运行 `--version`，并比对安装文件与归档的 SHA-256。若项目把 Cursor Hook 指向单独的程序，也要核对该程序。
+  - 归档和本机安装分别核验。当前已收敛为单一主程序 `agate`（不再维护 `agate-hooks` 副本）；Windows 可用 `Get-Command agate` 查实际路径，分别核对全局 PATH、归档 `bin/v<version>/windows/agate.exe`、`bin/agate.exe` 及根目录 `agate.exe`（如存在）的 `--version` 与 SHA-256 一致。若历史项目仍把 Hook 指向单独程序，才需同步核对该程序。
 
 ### Cursor 原生 Hook
 

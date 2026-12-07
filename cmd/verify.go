@@ -31,6 +31,7 @@ var (
 	flagStaged           bool
 	flagReport           bool
 	flagResumeAfterBreak bool
+	flagStaticOnly       bool
 	flagVerifyCommit     string
 	flagVerifyShareable  bool
 	flagVerifyDiffBase   string
@@ -76,6 +77,12 @@ var verifyCmd = &cobra.Command{
 
 		if flagStaged && strings.TrimSpace(flagVerifyCommit) != "" {
 			return fmt.Errorf("--staged 与 --commit 不能同时使用")
+		}
+		if flagStaticOnly && flagSkipGuard {
+			return &UsageError{Err: fmt.Errorf("--static-only 与 --skip-guard 不能同时使用")}
+		}
+		if flagStaticOnly && flagStrict {
+			return &UsageError{Err: fmt.Errorf("--static-only 与 --strict 不能同时使用")}
 		}
 
 		// 解析统一的仓库/工程根目录，兼容子目录调用 (AG-016)
@@ -274,6 +281,7 @@ var verifyCmd = &cobra.Command{
 		}
 
 		// Phase 0 扫描
+		var verifiedStagedChanges []git.StagedChange
 		if flagSkipGuard {
 			fmt.Fprintln(out, "  \033[93m[!] 已启用 --skip-guard 应急模式，跳过 Phase 0 安全红线扫描\033[0m")
 		} else if flagStaged {
@@ -297,6 +305,7 @@ var verifyCmd = &cobra.Command{
 				}
 
 				fmt.Fprintf(out, "  [i] 命中 Git 暂存区审查模式，定向审查 %d 条待提交变更...\n", len(stagedChanges))
+				verifiedStagedChanges = stagedChanges
 				entries := make([]guard.StagedEntry, 0, len(stagedChanges))
 				for _, ch := range stagedChanges {
 					entries = append(entries, guard.StagedEntry{
@@ -327,6 +336,19 @@ var verifyCmd = &cobra.Command{
 		if flagStrict || cmd.Flags().Changed("strict") {
 			effectiveStrict = flagStrict
 		}
+		if flagStaticOnly {
+			if effectiveStrict {
+				return onFail("", "", "", false, reporter.CheckBlocked, "严格模式禁止 --static-only 跳过动态测试", "严格模式已启用（guard.strict=true），禁止使用 --static-only 跳过动态测试", fmt.Errorf("严格模式禁止使用 --static-only 跳过动态测试"))
+			}
+			fmt.Fprintln(out, "  [i] 已启用 --static-only，仅执行 Phase 0 静态合规审计，跳过全仓动态测试与构建")
+			return onSuccess(false, false, reporter.CheckSkipped, "已启用 --static-only，仅完成 Phase 0 静态合规审计，跳过动态测试与构建", "静态合规审计通过 (--static-only，未执行动态测试)")
+		}
+		if !effectiveStrict && !flagSkipGuard && !flagResumeAfterBreak && streak < 2 {
+			if docsOnly, docCount := detectPureDocsChanges(workDir, flagStaged, verifiedStagedChanges, lockedCommitRef); docsOnly && docCount > 0 {
+				fmt.Fprintf(out, "  [i] 检测到本次仅涉及纯文档变更 (%d 个文件)，已完成 Phase 0 静态合规审计，跳过全仓动态测试与构建\n", docCount)
+				return onSuccess(false, false, reporter.CheckSkipped, fmt.Sprintf("检测到本次仅涉及纯文档变更 (%d 个文件)，跳过动态测试与构建", docCount), fmt.Sprintf("纯文档静态合规审计通过 (%d 个文档文件，未执行动态测试)", docCount))
+			}
+		}
 		outcome := runDynamicTestsWithOutcome(testRoot, effectiveStrict)
 		if outcome.Err != nil || !outcome.Passed {
 			dynStatus := reporter.CheckFailed
@@ -345,13 +367,31 @@ var verifyCmd = &cobra.Command{
 	},
 }
 
+func envWithoutGitRepoOverrides() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "GIT_DIR=") ||
+			strings.HasPrefix(upper, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(upper, "GIT_INDEX_FILE=") ||
+			strings.HasPrefix(upper, "GIT_OBJECT_DIRECTORY=") ||
+			strings.HasPrefix(upper, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func prepareCommitSnapshot(repoDir, commitRef string) (string, string, func(), error) {
 	cleanRef := strings.TrimSpace(commitRef)
 	if cleanRef == "" || strings.HasPrefix(cleanRef, "-") {
 		return "", "", nil, fmt.Errorf("非法的目标提交引用: %q", commitRef)
 	}
+	cleanEnv := envWithoutGitRepoOverrides()
 	revCmd := exec.Command("git", "rev-parse", "--verify", "--quiet", cleanRef+"^{commit}")
 	revCmd.Dir = repoDir
+	revCmd.Env = cleanEnv
 	revOut, err := revCmd.Output()
 	if err != nil {
 		return "", "", nil, fmt.Errorf("无法解析目标提交快照 %q: %w", cleanRef, err)
@@ -368,6 +408,7 @@ func prepareCommitSnapshot(repoDir, commitRef string) (string, string, func(), e
 
 	wtCmd := exec.Command("git", "worktree", "add", "--detach", tmpDir, resolvedCommit)
 	wtCmd.Dir = repoDir
+	wtCmd.Env = cleanEnv
 	if out, wtErr := wtCmd.CombinedOutput(); wtErr != nil {
 		_ = os.RemoveAll(tmpDir)
 		return "", "", nil, fmt.Errorf("检出提交快照 %s 失败: %s: %w", resolvedCommit, strings.TrimSpace(string(out)), wtErr)
@@ -376,6 +417,7 @@ func prepareCommitSnapshot(repoDir, commitRef string) (string, string, func(), e
 	cleanup := func() {
 		rmCmd := exec.Command("git", "worktree", "remove", "--force", tmpDir)
 		rmCmd.Dir = repoDir
+		rmCmd.Env = cleanEnv
 		_ = rmCmd.Run()
 		_ = os.RemoveAll(tmpDir)
 	}
@@ -472,7 +514,10 @@ func getStagedChangesFromTree(repoDir, baseTreeOID, treeOID string) ([]git.Stage
 	if len(out) == 0 {
 		return nil, nil
 	}
+	return parseDiffTreeNameStatusZ(out), nil
+}
 
+func parseDiffTreeNameStatusZ(out []byte) []git.StagedChange {
 	tokens := strings.Split(string(out), "\x00")
 	var changes []git.StagedChange
 	for i := 0; i < len(tokens); i++ {
@@ -508,7 +553,138 @@ func getStagedChangesFromTree(repoDir, baseTreeOID, treeOID string) ([]git.Stage
 			Path:   filepath.ToSlash(pathTok),
 		})
 	}
-	return changes, nil
+	return changes
+}
+
+func getCommitChanges(repoDir, commitSHA string) ([]git.StagedChange, bool) {
+	parentCmd := exec.Command("git", "rev-list", "--parents", "-n", "1", commitSHA)
+	parentCmd.Dir = repoDir
+	parentOut, err := parentCmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	if len(strings.Fields(string(parentOut))) > 2 {
+		return nil, false
+	}
+
+	diffCmd := exec.Command("git", "diff-tree", "--root", "-r", "-M", "--no-commit-id", "--name-status", "-z", commitSHA)
+	diffCmd.Dir = repoDir
+	out, err := diffCmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil, false
+	}
+	changes := parseDiffTreeNameStatusZ(out)
+	return changes, len(changes) > 0
+}
+
+func getWorktreeChangedPaths(repoDir string) ([]string, bool) {
+	if !git.IsGitRepo() {
+		return nil, false
+	}
+	cmd := exec.Command("git", "--no-optional-locks", "-C", repoDir, "status", "--porcelain=v1", "-z", "-uall")
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil, false
+	}
+	tokens := strings.Split(string(out), "\x00")
+	var paths []string
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "" {
+			continue
+		}
+		if len(tok) < 4 || tok[2] != ' ' {
+			return nil, false
+		}
+		p := filepath.ToSlash(tok[3:])
+		if p == "" || strings.HasSuffix(p, "/") {
+			return nil, false
+		}
+		paths = append(paths, p)
+		if tok[0] == 'R' || tok[0] == 'C' || tok[1] == 'R' || tok[1] == 'C' {
+			if i+1 >= len(tokens) {
+				return nil, false
+			}
+			i++
+			oldP := filepath.ToSlash(tokens[i])
+			if oldP == "" || strings.HasSuffix(oldP, "/") {
+				return nil, false
+			}
+			paths = append(paths, oldP)
+		}
+	}
+	return paths, len(paths) > 0
+}
+
+func detectPureDocsChanges(workDir string, isStaged bool, stagedChanges []git.StagedChange, commitSHA string) (bool, int) {
+	if isStaged {
+		if len(stagedChanges) == 0 {
+			return false, 0
+		}
+		for _, ch := range stagedChanges {
+			if !isPureDocPath(ch.Path) {
+				return false, 0
+			}
+			if strings.TrimSpace(ch.OldPath) != "" && !isPureDocPath(ch.OldPath) {
+				return false, 0
+			}
+		}
+		return true, len(stagedChanges)
+	}
+	if commitSHA != "" {
+		changes, ok := getCommitChanges(workDir, commitSHA)
+		if !ok || len(changes) == 0 {
+			return false, 0
+		}
+		for _, ch := range changes {
+			if !isPureDocPath(ch.Path) {
+				return false, 0
+			}
+			if strings.TrimSpace(ch.OldPath) != "" && !isPureDocPath(ch.OldPath) {
+				return false, 0
+			}
+		}
+		return true, len(changes)
+	}
+	paths, ok := getWorktreeChangedPaths(workDir)
+	if !ok || len(paths) == 0 {
+		return false, 0
+	}
+	for _, p := range paths {
+		if !isPureDocPath(p) {
+			return false, 0
+		}
+	}
+	return true, len(paths)
+}
+
+func isPureDocPath(rawPath string) bool {
+	p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rawPath)), "./")
+	if p == "" || strings.HasSuffix(p, "/") {
+		return false
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "internal/templates/") {
+		return false
+	}
+	segs := strings.Split(lower, "/")
+	for _, seg := range segs[:len(segs)-1] {
+		switch seg {
+		case "templates", "testdata", "fixtures", "__fixtures__", "__snapshots__", ".github", ".gitlab", ".agate":
+			return false
+		}
+	}
+	base := segs[len(segs)-1]
+	switch base {
+	case "license", "notice", "authors", "changelog":
+		return true
+	}
+	switch filepath.Ext(base) {
+	case ".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc":
+		return true
+	default:
+		return false
+	}
 }
 
 // runDynamicTests 调度 Phase 1 动态测试（优先自检脚本，其次框架探测）
@@ -904,6 +1080,7 @@ func init() {
 	verifyCmd.Flags().BoolVar(&flagStaged, "staged", false, "仅针对 Git 暂存区 (Index) 待提交文件进行高精度定向审查")
 	verifyCmd.Flags().BoolVar(&flagReport, "report", false, "自检完成后自动在 .ai-memory/reviews/ 生成自包含 HTML 审查物证报告")
 	verifyCmd.Flags().BoolVar(&flagResumeAfterBreak, "resume-after-break", false, "由人类确认后解除两振熔断并重新执行自检")
+	verifyCmd.Flags().BoolVar(&flagStaticOnly, "static-only", false, "仅执行 Phase 0 静态安全与代码洁癖审计，跳过动态测试与构建（不解除两振熔断）")
 	verifyCmd.Flags().StringVar(&flagVerifyCommit, "commit", "", "针对指定 Git 提交对象执行隔离快照验证（用于 pre-push 绑定待推送提交）")
 	rootCmd.AddCommand(verifyCmd)
 }

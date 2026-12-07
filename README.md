@@ -255,11 +255,13 @@ agate verify
 # 进阶参数：
 agate verify --staged               # 仅定向审查 Git 暂存区冻结树快照（冻结 HEAD^{tree}/空树与暂存树 OID 保证同源；空暂存区快速返回）
 agate verify --commit <ref>         # 对指定 Git 提交解析并绑定不可变 40 位 SHA 检出隔离快照执行审计与测试
+agate verify --static-only          # 仅执行 Phase 0 静态安全与代码洁癖审计，跳过动态测试与构建（不解除两振熔断）
 agate verify --strict               # 严格模式：未检测到自检脚本或测试套件时强制阻断交付
 agate verify --skip-guard           # 应急逃生模式：跳过 Phase 0 安全扫描，仅运行测试脚本
 agate verify --resume-after-break   # 人工确认排查修复后，解除两振硬熔断并重新执行完整静态+动态验证
 ```
 自检通过将输出 `[PASS]` 结果；如连续两次失败，AI 必须停手熔断交还主控权。
+非严格、非熔断恢复状态下，若本次工作区、`--staged` 或 `--commit` 变更集 100% 为普通项目文档（按通用文档后缀匹配并自动排除内嵌模板 `internal/templates/`、测试夹具与 CI/配置目录），`agate verify` 将在完成 Phase 0 静态合规审计后自动跳过耗时的全仓单测与构建（且不清除已有熔断计数、报告标 `PARTIAL`）。
 在人工确认已修复后，使用 `agate verify --resume-after-break` 重新验证（唯有当次完整执行静态审计与动态测试并真正通过后，熔断计数才会清零；空暂存或跳过任一检查直接 `[FAIL]` 并保留熔断计数）。
 
 #### CI 与远程合并门禁
@@ -422,7 +424,7 @@ graph TD
 .\scripts\archive.cmd
 # 或直接调用：powershell -ExecutionPolicy Bypass -File .\scripts\archive.ps1
 ```
-> 产物将自动输出至 `bin/v<version>/` 目录（包含 `windows/agate.exe`、`linux/agate`、`darwin/agate_amd64`、`darwin/agate_arm64`）。当前源码版本是 `0.6.7`，本地归档在 `bin/v0.6.7/`。页首 GitHub Release 徽章指向已经发布的版本，不表示 `0.6.7` 已经上传。
+> 产物将自动输出至 `bin/v<version>/` 目录（包含 `windows/agate.exe`、`linux/agate`、`darwin/agate_amd64`、`darwin/agate_arm64`）。当前源码版本是 `0.7.0`，本地归档在 `bin/v0.7.0/`。页首 GitHub Release 徽章指向 GitHub Releases 最新已发布版本。
 
 ### 2. 语义化版本升级与云端自动化发布
 ```bash

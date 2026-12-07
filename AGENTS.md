@@ -4,7 +4,7 @@
 
 <!-- agate:codex-rules:start -->
 ## Agate Codex Guardrails
-<!-- agate:rules-sha256:603754d1ef6b8aabd38a00ae65d34727b789be425a31b6903bd5270ef0fa0eee -->
+<!-- agate:rules-sha256:fde9eea676c6040eacdf36b821334550c3bb0f829bde02fda6e7a5c6eef66e43 -->
 # 核心协同与安全规范 (Agate / Agent Gate)
 
 ## 1. 中文原生与代码完整性
@@ -49,7 +49,8 @@
 - 文档泛化维护指令仅限变更此两份地图文件，严禁篡改业务自身的 README.md 或外部文档。
 
 ## 4. 闭环验证与两振熔断 (Fail-Fast)
-- 代码落盘后，必须主动在终端调用 `agate verify` 自检，拿到绿色 `[PASS]` 物证后方可交付。
+- 涉及代码、脚本、配置或内嵌模板（如 `internal/templates/*`）改动落盘后，必须主动在终端调用 `agate verify` 全量自检，拿到绿色 `[PASS]` 物证后方可交付。
+- 仅修改普通项目文档（如 `MAP.md`、`contexts/context.md`、`README.md`、`docs/*.md`、`TASK.md`、`MEMORY.md` 等，不涉及代码架构与内嵌模板）时，无需运行全仓动态测试，仅通过 `agate verify` 纯文档静态快路径（或 `agate verify --static-only`）完成 Phase 0 静态合规检查与 Diff 核对即可。
 - 同一错误若连续修复 2 次未果，必须强制触发熔断（`IsFinal=true`）停止盲试，向用户移交主控权并输出错误堆栈。
 
 ## 5. 绝对安全红线与动作外溢公理 (The Explicit Mandate Rule)

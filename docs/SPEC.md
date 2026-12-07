@@ -198,8 +198,8 @@ Agent 向用户交付时，聊天框必须包含类似下述格式的实机物�
 
 ### 6.3 两振熔断机制协议 (Two-Strike Circuit Breaker)
 1. **物理计数器与并发锁**：系统在隐形隔离区 `.ai-memory/.verify_streak` 中原子维护连续自检失败的次数（ASCII 格式数字），并由 `.ai-memory/locks/verify-streak.lock` 串行化保护（30s 陈旧锁自动回收，Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试）；
-2. **工具链跳过契约**：自定义自检脚本（`verify.cmd`/`verify.sh`）仅在显式输出 `[SKIP:NO_TOOLCHAIN]` 且退出码为 `3` 时，在非严格模式下视为工具链缺失跳过（严格模式下仍判失败）；
-3. **重置触发**：唯有当静态审计未跳过且动态测试实际执行并通过（`agate verify`、有效 `--resume-after-break`、`task handover` 或 `task done`）时，计数器才被原子清理并归零；空暂存、`--skip-guard`/`--skip-verify` 或动态测试跳过均保留原有失败计数，且 `--resume-after-break` 在未执行完整自检时直接返回 `[FAIL]` 并维持熔断；
+2. **工具链跳过、纯文档快路径与单测隔离契约**：自定义自检脚本（`verify.cmd`/`verify.sh`）必须严格透传 `go test`/`go build` 退出码，仅在显式输出 `[SKIP:NO_TOOLCHAIN]` 且退出码为 `3` 时在非严格模式下视为工具链缺失跳过（严格模式下仍判失败）；非严格且非熔断恢复状态下，工作区/`--staged`/`--commit` 变更集 100% 命中通用纯文档后缀白名单（排除 `internal/templates/`、`templates/`、`testdata/`、`fixtures/`、`.github/`、`.agate/` 及多父合并提交）或显式 `--static-only`（与 `--strict`/`--skip-guard` 互斥返回退出码 `2`，遇 `guard.strict=true` 阻断）时，须完整执行 Phase 0 静态审计后跳过动态测试，报告标 `PARTIAL`；涉及临时 Git 仓库与 `agate ci verify` 的单元测试须隔离宿主机全局 Git 配置并清空 9 项 CI 环境变量（`clearCIEnv`），防止 CI Runner 环境变量泄漏导致误败；
+3. **重置触发**：唯有当静态审计未跳过且动态测试实际执行并通过（`agate verify`、有效 `--resume-after-break`、`task handover` 或 `task done`）时，计数器才被原子清理并归零；空暂存、`--skip-guard`/`--skip-verify`、`--static-only`、纯文档静态快路径或动态测试跳过均保留原有失败计数，且 `--resume-after-break` 在未执行完整自检时直接返回 `[FAIL]` 并维持熔断；
 4. **熔断与红线警示**：当连续失败次数 `>= 2` 时：
    - CLI 强制向终端标准错误/输出打印醒目红色熔断框；
    - Agent 必须将当次轮次标记为最终轮次（`IsFinal=true`），严禁继续盲目猜测与死循环修改代码；

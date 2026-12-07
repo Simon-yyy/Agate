@@ -193,10 +193,10 @@ var ciVerifyCmd = &cobra.Command{
 	Use:   "verify",
 	Short: "在 CI 环境执行严格验证并生成审查报告",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		oldStrict, oldReport, oldStaged, oldSkipGuard, oldCommit := flagStrict, flagReport, flagStaged, flagSkipGuard, flagVerifyCommit
+		oldStrict, oldReport, oldStaged, oldSkipGuard, oldStaticOnly, oldCommit := flagStrict, flagReport, flagStaged, flagSkipGuard, flagStaticOnly, flagVerifyCommit
 		oldShareable, oldBase, oldHead, oldSrc := flagVerifyShareable, flagVerifyDiffBase, flagVerifyDiffHead, flagVerifyDiffSource
 		defer func() {
-			flagStrict, flagReport, flagStaged, flagSkipGuard, flagVerifyCommit = oldStrict, oldReport, oldStaged, oldSkipGuard, oldCommit
+			flagStrict, flagReport, flagStaged, flagSkipGuard, flagStaticOnly, flagVerifyCommit = oldStrict, oldReport, oldStaged, oldSkipGuard, oldStaticOnly, oldCommit
 			flagVerifyShareable, flagVerifyDiffBase, flagVerifyDiffHead, flagVerifyDiffSource = oldShareable, oldBase, oldHead, oldSrc
 		}()
 
@@ -217,6 +217,7 @@ var ciVerifyCmd = &cobra.Command{
 		flagReport = true
 		flagStaged = false
 		flagSkipGuard = false
+		flagStaticOnly = false
 		flagVerifyShareable = true
 		flagVerifyDiffBase = base
 		flagVerifyDiffHead = head

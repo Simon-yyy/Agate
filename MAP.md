@@ -24,10 +24,10 @@
 ### 2. 闭环自检与校验
 
 - **执行本地自检**：`./verify.sh`（Linux/macOS）或 `verify.cmd`（Windows）
-- **调度 CLI 门禁**：`agate verify [--staged] [--strict] [--skip-guard] [--report] [--commit <ref>]`（优先调度脚本，无脚本时探测语言测试套件；支持 `--commit` 针对指定提交隔离快照验证）
+- **调度 CLI 门禁**：`agate verify [--staged] [--strict] [--skip-guard] [--static-only] [--report] [--commit <ref>]`（优先调度脚本，无脚本时探测语言测试套件；支持 `--commit` 针对指定提交隔离快照验证；非严格/非熔断状态下仅改动普通文档时自动走 Phase 0 静态快路径跳过全仓单测）
 - **熔断人工恢复**：`agate verify --resume-after-break`（由人类确认已排查修复后解除两振硬熔断并重试验证）
 - **CI 远程门禁**：`agate ci verify [--base <ref>] [--head <ref>]`（强制严格模式并生成可分享脱敏审查报告，供 GitHub Actions/GitLab CI 调用）
-- **单元测试套件**：`go test -mod=vendor -v ./...`
+- **单元测试套件**：`go test -mod=vendor -v ./...`（单测已隔离宿主机全局 Git 配置及 9 项 CI 环境变量，保障本地与 GitHub Actions 流水线一致通过）
 
 ### 3. 工程初始化与治理
 
@@ -62,9 +62,9 @@
 
 ### 1. 命令行交互层 (`cmd/`)
 
-- [cmd/root.go](cmd/root.go)：CLI 根命令定义、版本号与全局通用配置。
+- [cmd/root.go](cmd/root.go)：CLI 根命令定义、当前主程序版本号（`0.7.0`）与全局通用配置。
 - [cmd/init.go](cmd/init.go)：`agate init` 编排入口，先预览并校验规则计划，再装配受管入口、双地图、协同资产。目录还不是 Git 仓库时执行 `git init`，然后写入私有排除和 Git 本地门禁。家目录、文件系统根目录和 `--no-git` 不建仓库。
-- [cmd/verify.go](cmd/verify.go)：`agate verify` 自检引擎，执行 Phase 0 安全红线审计、暂存区/指定提交（`--commit`）隔离快照测试套件调度（`verify.cmd`/`verify.sh` 仅认 `[SKIP:NO_TOOLCHAIN]` + 退出码 `3` 为工具链缺失跳过；`--staged` 先冻结 `HEAD^{tree}`/`empty-tree` 与暂存区树 OID 保证审计、测试、报告同源；`--commit` 绑定不可变 40 位提交 SHA，防止分支推进漂移）、`.verify_streak` 并发互斥锁保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试），以及 `--resume-after-break` 在未执行完整静态+动态自检或空暂存时保持熔断并失败退出。
+- [cmd/verify.go](cmd/verify.go)：`agate verify` 自检引擎，执行 Phase 0 安全红线审计、暂存区/指定提交（`--commit`）隔离快照测试套件调度（`verify.cmd`/`verify.sh` 仅认 `[SKIP:NO_TOOLCHAIN]` + 退出码 `3` 为工具链缺失跳过；`--staged` 先冻结 `HEAD^{tree}`/`empty-tree` 与暂存区树 OID 保证审计、测试、报告同源；`--commit` 绑定不可变 40 位提交 SHA，防止分支推进漂移）、通用纯文档静态快路径与 `--static-only`（工作区/`--staged`/`--commit` 仅变更普通文档扩展名且不涉及 `internal/templates/`、`templates/`、`testdata/`、`fixtures/`、`.github/`、`.agate/` 等目录，且非严格/非熔断恢复时，完整完成 Phase 0 审计后跳过动态测试；`--static-only` 与 `--strict`/`--skip-guard` 互斥返回退出码 `2`）、`.verify_streak` 并发互斥锁保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试），以及 `--resume-after-break` 在未执行完整静态+动态自检或空暂存时保持熔断并失败退出。
 - [cmd/ci.go](cmd/ci.go)：`agate ci verify` 远程门禁入口，固定启用严格校验、可分享脱敏模式与基于基线提交范围的 HTML 物证报告；优先采用不可变 PR 基线 SHA（`GITHUB_PR_BASE_SHA` / `GITHUB_EVENT_PATH` / 合并提交首父提交 `head^1`），目标 `head` 存在时始终通过 `--commit <head>` 隔离校验，且当显式参数或 CI 环境变量指定了不可解析的目标提交时直接硬阻断（拒绝回退当前工作树）。
 - [cmd/scan.go](cmd/scan.go)：`agate scan` 静态技术栈嗅探器与端口提取器（支持行内注释剥离与单文件多端口提取），支持双地图回填。
 - [cmd/isolate.go](cmd/isolate.go)：`agate isolate` 命令行入口，独立触发 Git 隔离治理。

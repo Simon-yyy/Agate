@@ -241,7 +241,13 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
 解决工作区脏代码与实际准备提交或推送内容脱节的痛点：
 - `--staged` 固定锁定基准树（`HEAD^{tree}` 或空树）与 Git 索引（Index）Tree OID 快照，结合 `git show` 与双树对比 `GetGitDiffBetweenTrees` 直接审查待提交内容（包含双地图暂存校验、不回退工作树）与隔离测试，保障验证期 `HEAD` 漂移不污染报告 Diff；
 - `--commit <ref>`（由 `pre-push` 或 `agate ci verify` 按目标提交触发）先将 `<ref>` 解析为不可变 40 位提交 SHA 并检出隔离快照执行静态审计、动态测试与报告 Diff 绑定；
-- 仅当暂存区或待推送提交内容触发安全红线或测试失败时阻断，未暂存的本地探索性脏代码互不干扰。
+- 仅当暂存区或待推送提交内容触发安全红线或测试失败时阻断，未暂存的本地探索性脏代码互不干扰；
+- **纯文档静态快路径与 `--static-only`**：在工作区、`--staged` 与 `--commit` 模式下，当非严格（`!strict`）且非熔断恢复状态、且变更集全部命中通用纯文档后缀白名单（`.md`/`.markdown`/`.mdx`/`.txt`/`.rst`/`.adoc` 及 `LICENSE`/`NOTICE`/`AUTHORS`/`CHANGELOG`，并 fail-closed 排除 `internal/templates/`、`templates/`、`testdata/`、`fixtures/`、`.github/`、`.agate/` 及多父合并提交）时，完整执行 Phase 0 静态安全审计后自动跳过动态测试与构建；同时提供显式 `--static-only` 参数（与 `--strict`/`--skip-guard` 互斥）。
+
+#### 4. 自举验证退出码透传与 CI/宿主机单测环境隔离 (`verify.cmd` / `cmd/*_test.go`)
+保障本地与 GitHub Actions/GitLab CI 流水线测试结果确定一致：
+- 根目录自举脚本 `verify.cmd` / `verify.sh` 严格透传 `go test` 与 `go build` 退出码，避免批处理块内错误码被吞没导致假绿；
+- 涉及临时 Git 仓库与 `agate ci verify` 的单元测试统一隔离宿主机全局 Git 配置（`GIT_CONFIG_GLOBAL`/`core.hooksPath`）并通过 `clearCIEnv` 清空 9 项 CI 环境变量（`GITHUB_SHA`、`GITHUB_PR_*`、`GITHUB_EVENT_PATH`、`CI_COMMIT_*` 等），防止宿主 Runner 环境变量泄漏进临时测试仓触发误报。
 
 ### 3.8 跨 Agent 任务接力与状态机设计 (Agate Relay)
 为了支持开发者在多款 AI 编程助手（Codex、Cursor、Antigravity、Claude Code、Windsurf）之间丝滑接力，Agate 引入了轻量级离线任务中枢：
@@ -282,7 +288,7 @@ Agate 在初始化扫描上下文时，批量执行 `git -c core.quotepath=false
 ### 3.10 两振熔断机制 (Two-Strike Circuit Breaker) 物理实现
 为了在物理层彻底杜绝 AI Agent 面对报错盲目猜测、反复死循环改动代码：
 - `cmd/verify.go` 在 `.ai-memory/.verify_streak` 中原子维护连续自检失败计数，并由 `.ai-memory/locks/verify-streak.lock` 串行化保护（Windows 下对 `DELETE_PENDING` 权限竞态做短时退避重试）；
-- 唯有当静态审计未跳过且动态测试实际执行并通过时（包括 `agate task handover`/`done`），计数器才重置归零；空暂存、`--skip-guard` 或 `[SKIP:NO_TOOLCHAIN]` 等未完整校验分支均保留原有失败计数；
+- 唯有当静态审计未跳过且动态测试实际执行并通过时（包括 `agate task handover`/`done`），计数器才重置归零；空暂存、`--skip-guard`、`--static-only`、纯文档静态快路径或 `[SKIP:NO_TOOLCHAIN]` 等未完整校验分支均保留原有失败计数；
 - 当检测到连续自检失败次数 `>= 2` 时，CLI 强行向终端输出醒目红色熔断警示框，提示 Agent 必须停手交还主控权；人类传入 `--resume-after-break` 后，唯有当次完整执行静态+动态自检并真正通过才会解除熔断计数，未完整执行时直接返回红色 `[FAIL]` 并保留原计数。
 
 ### 3.11 开放式工具扩展体系与多工具独立窗口视图 (`agate profile` & `agate workspace`)

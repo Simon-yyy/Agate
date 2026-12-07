@@ -69,6 +69,8 @@ func initTestGitRepo(t *testing.T) (string, func()) {
 		flagStaged = false
 		flagReport = false
 		flagResumeAfterBreak = false
+		flagStaticOnly = false
+		flagVerifyCommit = ""
 		flagExportOutput = ""
 		flagExportOpen = false
 		flagExportStaged = false
@@ -77,7 +79,7 @@ func initTestGitRepo(t *testing.T) (string, func()) {
 		flagTaskNextAgent = "any"
 		flagTaskNote = ""
 		flagTaskSkipVerify = false
-		for _, name := range []string{"skip-guard", "strict", "staged", "report", "resume-after-break"} {
+		for _, name := range []string{"skip-guard", "strict", "staged", "report", "resume-after-break", "static-only", "commit"} {
 			if flag := verifyCmd.Flags().Lookup(name); flag != nil {
 				flag.Changed = false
 			}
@@ -456,4 +458,220 @@ func TestTailLines(t *testing.T) {
 		t.Errorf("长文本截断或 CRLF 清理异常: %q", got)
 	}
 }
+
+func TestVerifyPureDocsFastPathAndStaticOnly(t *testing.T) {
+	emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(emptyCfg, nil, 0644); err != nil {
+		t.Fatalf("创建空全局 gitconfig 失败: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+
+	tempDir, cleanup := initTestGitRepo(t)
+	defer cleanup()
+
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = tempDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v 失败: %s: %v", args, strings.TrimSpace(string(out)), err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "tester@example.com")
+
+	if err := os.WriteFile(filepath.Join(tempDir, "MAP.md"), []byte("# MAP\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tempDir, "contexts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "README.md"), []byte("# README\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 放置一个必定失败的动态测试脚本，用于反证纯文档快路径确实跳过了全仓动态测试
+	writeVerifyFixture(t, tempDir, false)
+	runGit("add", ".")
+	runGit("commit", "--no-verify", "-m", "baseline")
+
+	resetFlags := func() {
+		flagSkipGuard = false
+		flagStrict = false
+		flagStaged = false
+		flagReport = false
+		flagResumeAfterBreak = false
+		flagStaticOnly = false
+		flagVerifyCommit = ""
+		for _, name := range []string{"skip-guard", "strict", "staged", "report", "resume-after-break", "static-only", "commit"} {
+			if f := verifyCmd.Flags().Lookup(name); f != nil {
+				f.Changed = false
+			}
+		}
+	}
+	runVerifyWithArgs := func(args ...string) (string, error) {
+		resetFlags()
+		var buf bytes.Buffer
+		rootCmd.SetOut(&buf)
+		rootCmd.SetErr(&buf)
+		defer func() {
+			rootCmd.SetOut(os.Stdout)
+			rootCmd.SetErr(os.Stderr)
+			resetFlags()
+		}()
+		rootCmd.SetArgs(append([]string{"verify"}, args...))
+		err := rootCmd.Execute()
+		return buf.String(), err
+	}
+
+	// 1. 工作区纯文档修改（含 MAP.md、README.md、docs/guide.md）：应通过 Phase 0 并跳过失败的动态脚本
+	if err := os.MkdirAll(filepath.Join(tempDir, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "MAP.md"), []byte("# MAP v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "README.md"), []byte("# README v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "docs", "guide.md"), []byte("# Guide\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runVerifyWithArgs()
+	if err != nil {
+		t.Fatalf("工作区纯文档变更应自动走静态快路径通过，实际 err=%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "纯文档") {
+		t.Fatalf("纯文档快路径输出应提示跳过全仓动态测试，实际:\n%s", out)
+	}
+
+	// 2. 纯文档含 Phase 0 违规（如未隔离的 TASK.md 泄露或破坏双地图成对契约）时，Phase 0 仍必须拦截
+	if err := os.WriteFile(filepath.Join(tempDir, "TASK.md"), []byte("# leaked task\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs(); err == nil {
+		t.Fatalf("纯文档包含未隔离私有文件 TASK.md 时 Phase 0 仍必须拦截失败")
+	}
+	// 清零前述刻意触发的失败计数，恢复干净基线后再继续，并将 .ai-memory/ 加入本地排除模拟真实 Agate 隔离仓库
+	_ = recordVerifySuccessE(tempDir)
+	if err := os.WriteFile(filepath.Join(tempDir, ".git", "info", "exclude"), []byte(".ai-memory/\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(tempDir, "TASK.md"))
+	_ = os.RemoveAll(filepath.Join(tempDir, "docs"))
+	runGit("checkout", "--", "MAP.md")
+
+	// 3. --staged 纯文档变更应跳过失败动态测试并放行
+	runGit("add", "README.md")
+	out, err = runVerifyWithArgs("--staged")
+	if err != nil {
+		t.Fatalf("--staged 纯文档变更应自动走静态快路径通过，实际 err=%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "纯文档") {
+		t.Fatalf("--staged 纯文档快路径应有明确提示，实际:\n%s", out)
+	}
+
+	// 4. --commit 纯文档提交应跳过失败动态测试并放行
+	runGit("commit", "--no-verify", "-m", "docs only")
+	docCommit := runGit("rev-parse", "HEAD")
+	out, err = runVerifyWithArgs("--commit", docCommit)
+	if err != nil {
+		t.Fatalf("--commit 纯文档提交应自动走静态快路径通过，实际 err=%v\n%s", err, out)
+	}
+
+	// 5. 内嵌模板目录 internal/templates/*.md 不可跳过动态测试
+	if err := os.MkdirAll(filepath.Join(tempDir, "internal", "templates"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "internal", "templates", "SKILL.md"), []byte("# rule\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs(); err == nil {
+		t.Fatalf("internal/templates/*.md 属于编译内嵌模板，绝不允许跳过动态测试")
+	}
+	_ = os.RemoveAll(filepath.Join(tempDir, "internal"))
+	_ = recordVerifySuccessE(tempDir)
+
+	// 6. 混合变更（文档 + Go 源码）不可跳过动态测试
+	if err := os.WriteFile(filepath.Join(tempDir, "README.md"), []byte("# README v3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "main.go"), []byte("package main\n\nfunc main() { _ = 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs(); err == nil {
+		t.Fatalf("混合改动包含 Go 源码时必须运行动态测试并失败")
+	}
+	runGit("checkout", "--", "main.go")
+	_ = recordVerifySuccessE(tempDir)
+
+	// 7. 严格模式 (--strict 或 guard.strict=true) 下纯文档也必须运行动态测试
+	if _, err := runVerifyWithArgs("--strict"); err == nil {
+		t.Fatalf("--strict 模式下纯文档也必须执行动态测试并失败")
+	}
+	_ = recordVerifySuccessE(tempDir)
+
+	if err := os.MkdirAll(filepath.Join(tempDir, ".agate"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, ".agate", "config.toml"), []byte("[guard]\nstrict = true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs(); err == nil {
+		t.Fatalf("项目配置 guard.strict=true 时必须执行动态测试并失败")
+	}
+	_ = os.RemoveAll(filepath.Join(tempDir, ".agate"))
+	_ = recordVerifySuccessE(tempDir)
+
+	// 8. 纯文档快路径不得清零已有的 .verify_streak，也不可用 --resume-after-break 绕过熔断
+	if _, err := recordVerifyFailureE(tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs(); err != nil {
+		t.Fatalf("streak=1 时纯文档变更仍应通过静态快路径: %v", err)
+	}
+	if gotStreak := verifyFailureStreak(tempDir); gotStreak != 1 {
+		t.Fatalf("纯文档快路径未执行动态测试，严禁清零既有 .verify_streak，got=%d want=1", gotStreak)
+	}
+	if _, err := recordVerifyFailureE(tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runVerifyWithArgs("--resume-after-break"); err == nil {
+		t.Fatalf("两振熔断开启后，纯文档变更配 --resume-after-break 不得跳过动态测试并解除熔断")
+	}
+	_ = recordVerifySuccessE(tempDir)
+
+	// 9. --static-only 显式模式：即便是 Go 源码变动也只跑 Phase 0 跳过动态测试，且不清除已有 streak
+	if err := os.WriteFile(filepath.Join(tempDir, "main.go"), []byte("package main\n\nfunc main() { _ = 2 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordVerifyFailureE(tempDir); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runVerifyWithArgs("--static-only")
+	if err != nil {
+		t.Fatalf("--static-only 仅执行 Phase 0 应通过，实际 err=%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "--static-only") {
+		t.Fatalf("--static-only 输出应包含明确提示，实际:\n%s", out)
+	}
+	if gotStreak := verifyFailureStreak(tempDir); gotStreak != 1 {
+		t.Fatalf("--static-only 不得清零既有 .verify_streak，got=%d want=1", gotStreak)
+	}
+	if _, err := runVerifyWithArgs("--static-only", "--strict"); err == nil || !IsUsageError(err) {
+		t.Fatalf("--static-only --strict 必须返回 UsageError，实际 err=%v", err)
+	}
+	if _, err := runVerifyWithArgs("--static-only", "--skip-guard"); err == nil || !IsUsageError(err) {
+		t.Fatalf("--static-only --skip-guard 必须返回 UsageError，实际 err=%v", err)
+	}
+}
+
 
