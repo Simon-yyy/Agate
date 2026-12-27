@@ -449,3 +449,29 @@ func TestFrontmatterMarkdownAndPointerFormats(t *testing.T) {
 		}
 	}
 }
+
+// 硬链接可在不授予符号链接权限时验证规则替换不会改写项目外的同一文件。
+func TestRuleReplacementPreservesExternalHardLink(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	source := filepath.Join(other, "rules.md")
+	dest := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(source, []byte("原有规则"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(source, dest); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := BuildPlan(root, []byte("新规则"), []AgentTarget{TargetCodex}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != "原有规则" {
+		t.Fatal("外部文件被改写")
+	}
+	if got, err := os.ReadFile(dest); err != nil || !strings.Contains(string(got), "新规则") {
+		t.Fatal("目标未更新")
+	}
+}

@@ -36,7 +36,7 @@ func TestRelayFullLifecycle(t *testing.T) {
 	initGitRepo(t, tmpDir)
 
 	// 初始文件配置
-	_ = os.WriteFile(filepath.Join(tmpDir, "AGENTS.md"), []byte("# AGENTS"), 0644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
 
@@ -283,7 +283,7 @@ func TestClaimTaskRejectsDoneTask(t *testing.T) {
 func TestHandoverAndDoneBlockWhenTestFailedWithEmptyOutput(t *testing.T) {
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
-	_ = os.WriteFile(filepath.Join(tmpDir, "AGENTS.md"), []byte("# AGENTS"), 0644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
 
@@ -316,7 +316,7 @@ func TestHandoverAndDoneBlockWhenTestFailedWithEmptyOutput(t *testing.T) {
 func TestResumeTaskEnforcesNextAgent(t *testing.T) {
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
-	_ = os.WriteFile(filepath.Join(tmpDir, "AGENTS.md"), []byte("# AGENTS"), 0644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
 
@@ -468,6 +468,7 @@ func TestMultiRoleRelayDevTestOpsAndSessionRoleCardIsolation(t *testing.T) {
 
 	agentsMDPath := filepath.Join(tmpDir, "AGENTS.md")
 	originalAgentsContent := "# AGENTS\nShared rules"
+	_ = os.WriteFile(filepath.Join(tmpDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.WriteFile(agentsMDPath, []byte(originalAgentsContent), 0644)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
@@ -590,7 +591,7 @@ func TestRelayPublicAPIRejectsEmptyAgent(t *testing.T) {
 	// R3-F03: Relay 公共包接口直接调用时，严禁以空/纯空白身份写入任务或租约
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
-	_ = os.WriteFile(filepath.Join(tmpDir, "AGENTS.md"), []byte("# AGENTS"), 0644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
 
@@ -651,4 +652,3 @@ func TestRelayPublicAPIRejectsEmptyAgent(t *testing.T) {
 		t.Fatalf("被拦截后 TASK.md 不得被覆写为空执行者")
 	}
 }
-

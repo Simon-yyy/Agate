@@ -10,6 +10,7 @@ import (
 	agentinfo "agate/pkg/agent"
 	"agate/pkg/config"
 	"agate/pkg/git"
+	"agate/pkg/harness"
 
 	"github.com/spf13/cobra"
 )
@@ -20,9 +21,26 @@ func resolveProjectRoot() (string, error) {
 		return "", fmt.Errorf("获取当前工作目录失败: %w", err)
 	}
 	if repoRoot, err := git.GetRepoRoot(pwd); err == nil && repoRoot != "" {
-		return repoRoot, nil
+		pwd = repoRoot
 	}
-	return pwd, nil
+	return git.ResolvePhysicalDir(pwd)
+}
+
+func checkLocalProfile(root string, requireIgnored bool) error {
+	if err := harness.CheckProjectPath(root, config.LocalFileName); err != nil {
+		return err
+	}
+	rows, err := git.InspectPrivateExclusions(root, []string{config.LocalFileName})
+	if err != nil {
+		return fmt.Errorf("无法核验 --local 的 Git 隔离状态，已中止写入: %w", err)
+	}
+	if rows[0].Tracked {
+		return fmt.Errorf("%s 已被 Git 跟踪，拒绝写入本机私有配置", config.LocalFileName)
+	}
+	if requireIgnored && !rows[0].Ignored {
+		return fmt.Errorf("%s 未被 Git 有效忽略，请检查反向排除规则，已中止写入", config.LocalFileName)
+	}
+	return nil
 }
 
 func newProfileCommand() *cobra.Command {
@@ -162,9 +180,20 @@ func newProfileAddCommand() *cobra.Command {
 				targetFile = filepath.Join(root, filepath.FromSlash(config.FileName))
 			}
 
-			if useLocal && git.IsGitRepo() {
+			if !useGlobal {
+				if err := harness.CheckProjectPath(root, targetFile); err != nil {
+					return err
+				}
+			}
+			if useLocal {
+				if err := checkLocalProfile(root, false); err != nil {
+					return err
+				}
 				if _, err := git.ApplyPrivateExclusions([]string{config.LocalFileName}, root); err != nil {
 					return fmt.Errorf("无法将本机私有配置 %s 加入 .git/info/exclude 隔离，已中止写入: %w", config.LocalFileName, err)
+				}
+				if err := checkLocalProfile(root, true); err != nil {
+					return err
 				}
 			}
 			if err := config.UpsertProfile(targetFile, name, cleanProfile); err != nil {
@@ -174,7 +203,7 @@ func newProfileAddCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.Flags().StringVar(&rulePath, "path", "", "项目内相对规则路径（如 .trae/rules.md 或 .cursor/rules/agate.mdc）")
+	command.Flags().StringVar(&rulePath, "path", "", "项目内相对规则路径（如 .example-tool/rules.md 或 .cursor/rules/agate.mdc）")
 	command.Flags().StringVar(&format, "format", "markdown", "规则渲染格式: markdown | frontmatter-md | pointer")
 	command.Flags().StringVar(&source, "source", "用户通过 agate profile add 注册", "入口路径确认来源说明")
 	command.Flags().StringVar(&version, "version", "1.0", "适用工具版本说明")

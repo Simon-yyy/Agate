@@ -11,6 +11,8 @@ permissions:
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,13 +20,18 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version-file: 'go.mod'
+          go-version-file: .go-version
           cache: true
 
+      - name: Check release toolchain
+        run: |
+          go version
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+
       - name: Run Tests
-        run: go test -mod=vendor -v ./...
+        run: go test -count=1 -mod=vendor -v ./...
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

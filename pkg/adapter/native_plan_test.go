@@ -103,7 +103,7 @@ func TestPlanNativeHooksMergesExistingWithoutClobber(t *testing.T) {
   "version": 1,
   "hooks": {
     "preToolUse": [
-      {"command": "agate prompt --hook --host cursor --event preToolUse", "failClosed": true},
+      {"command": "agate prompt --hook --host cursor --event preToolUse", "agateManaged": true, "failClosed": true},
       {"command": "user-custom-hook.ps1"}
     ],
     "sessionStart": [

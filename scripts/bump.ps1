@@ -1,146 +1,100 @@
-# scripts/bump.ps1 - Agate semantic version bump and release script (PowerShell)
+﻿# 版本升级与可选的显式发布
 param(
     [string]$Type = "patch",
     [switch]$Release
 )
-
 $ErrorActionPreference = "Stop"
 
 function Invoke-CheckedGit {
-    param(
-        [string[]]$GitArgs,
-        [string]$StageDesc
-    )
-    & git @GitArgs
+    param([string[]]$GitArgs)
+    $output = & git @GitArgs
     if ($LASTEXITCODE -ne 0) {
-        Remove-Item Env:\ALLOW_AUTOMATED_PUSH -ErrorAction SilentlyContinue
-        throw "Git step failed ($StageDesc) with exit code $LASTEXITCODE."
+        throw "Git 步骤 $($GitArgs[0]) 失败，退出码 $LASTEXITCODE"
+    }
+    return $output
+}
+function Get-BumpStatus {
+    return (Invoke-CheckedGit @("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")) -join "`n"
+}
+function Assert-BumpClean {
+    if (Get-BumpStatus) { throw "存在未提交变更 (uncommitted changes)，请先处理暂存、未暂存及未跟踪文件" }
+}
+function Assert-ReleaseCommit {
+    Assert-BumpClean
+    if ((Invoke-CheckedGit @("rev-parse", "--verify", "HEAD^{commit}")) -cne $commit -or
+        (Invoke-CheckedGit @("symbolic-ref", "--short", "HEAD")) -cne $branch) {
+        throw "发布分支或提交已变化"
     }
 }
 
 $rootFile = "cmd/root.go"
-if (!(Test-Path $rootFile)) {
-    Write-Error "cmd/root.go not found. Please run this script from the project root."
+if (!(Test-Path -LiteralPath $rootFile -PathType Leaf) -or ((Get-Item -LiteralPath $rootFile).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "请从项目根目录运行，版本文件必须为普通文件"
+}
+Assert-BumpClean
+$base = Invoke-CheckedGit @("rev-parse", "--verify", "HEAD^{commit}")
+if ($base -cnotmatch '^[a-f0-9]{40}$') { throw "无法解析当前提交" }
+$path = (Resolve-Path -LiteralPath $rootFile).Path
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$content = [IO.File]::ReadAllText($path, $utf8)
+$matchesFound = [regex]::Matches($content, '(?m)^\s*(?:var |const )?version = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$')
+if ($matchesFound.Count -ne 1) { throw "无法解析当前版本" }
+$match = $matchesFound[0].Groups[1]
+$current = $match.Value
+$major, $minor, $patch = $current.Split('.') | ForEach-Object { [int]$_ }
+switch ($Type) {
+    "patch" { $newVersion = "$major.$minor.$($patch + 1)" }
+    "minor" { $newVersion = "$major.$($minor + 1).0" }
+    "major" { $newVersion = "$($major + 1).0.0" }
+    default { $newVersion = $Type -replace '^v','' }
+}
+if ($newVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z' -or $newVersion -eq $current) { throw "无效或重复的版本号" }
+if ($Release) {
+    $branch = Invoke-CheckedGit @("symbolic-ref","--short","HEAD")
+    if (!$branch) { throw "无法确定发布分支" }
+    if (Invoke-CheckedGit @("tag","--list","v$newVersion")) { throw "标签已存在" }
 }
 
-# 1. Extract current version
-$currentVersion = "0.1.0"
-$lines = Get-Content -Path $rootFile
-foreach ($line in $lines) {
-    if ($line.Contains("version = ")) {
-        $start = $line.IndexOf('"') + 1
-        $end = $line.LastIndexOf('"')
-        if ($start -gt 0 -and $end -gt $start) {
-            $currentVersion = $line.Substring($start, $end - $start)
-            break
-        }
-    }
+Assert-BumpClean
+if ((Invoke-CheckedGit @("rev-parse","--verify","HEAD^{commit}")) -cne $base -or [IO.File]::ReadAllText($path,$utf8) -cne $content) {
+    throw "版本基线已变化"
 }
-
-# 2. Calculate target version
-$parts = $currentVersion.Split('.')
-[int]$major = if ($parts.Length -ge 1) { [int]$parts[0] } else { 0 }
-[int]$minor = if ($parts.Length -ge 2) { [int]$parts[1] } else { 0 }
-[int]$patch = if ($parts.Length -ge 3) { [int]$parts[2] } else { 0 }
-
-switch ($Type.ToLower()) {
-    "patch" {
-        $patch++
-        $newVersion = "$major.$minor.$patch"
-    }
-    "minor" {
-        $minor++
-        $patch = 0
-        $newVersion = "$major.$minor.$patch"
-    }
-    "major" {
-        $major++
-        $minor = 0
-        $patch = 0
-        $newVersion = "$major.$minor.$patch"
-    }
-    default {
-        $cleanVer = $Type.TrimStart('v')
-        if ($cleanVer -match '^\d+\.\d+\.\d+') {
-            $newVersion = $cleanVer
-        } else {
-            Write-Error "Invalid bump type: $Type (supported: patch, minor, major or explicit version like 0.2.5)"
-        }
-    }
-}
+$updated = $content.Remove($match.Index,$match.Length).Insert($match.Index,$newVersion)
+[IO.File]::WriteAllText($path, $updated, $utf8)
+Write-Host "已更新 v$current 至 v$newVersion"
 
 if ($Release) {
-    # Pre-check staging area, branch and tag availability before mutating repository state
-    $staged = & git diff --cached --name-only
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to inspect git staging index."
+    if ((Get-BumpStatus) -cne " M $rootFile" -or [IO.File]::ReadAllText($path,$utf8) -cne $updated) {
+        throw "检测到预期版本修改以外的变更"
     }
-    if ($staged) {
-        throw "Refusing release: existing staged changes detected in index ($($staged -join ', '))."
+    $expected = Invoke-CheckedGit @("hash-object",$rootFile)
+    Invoke-CheckedGit @("add","--",$rootFile)
+    if ((Invoke-CheckedGit @("rev-parse",":$rootFile")) -cne $expected) { throw "版本文件暂存内容异常" }
+    Invoke-CheckedGit @("commit","--only","-m","发布 v$newVersion","--",$rootFile)
+    $commit = Invoke-CheckedGit @("rev-parse","--verify","HEAD^{commit}")
+    if ($commit -cnotmatch '^[a-f0-9]{40}$' -or (Invoke-CheckedGit @("rev-parse","$commit^")) -cne $base) {
+        throw "提交基线异常"
     }
-    $currentBranch = (& git rev-parse --abbrev-ref HEAD).Trim()
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($currentBranch) -or $currentBranch -eq "HEAD") {
-        throw "Refusing release: unable to determine target branch (detached HEAD or git error)."
+    $changed = @(Invoke-CheckedGit @("diff","--name-only",$base,$commit))
+    if ($changed.Count -ne 1 -or $changed[0] -cne $rootFile -or
+        (Invoke-CheckedGit @("rev-parse","${commit}:$rootFile")) -cne $expected) {
+        throw "版本提交不符合预期"
     }
-    & git rev-parse -q --verify "refs/tags/v$newVersion" > $null 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        throw "Refusing release: tag v$newVersion already exists."
+    Assert-ReleaseCommit
+    & "$PSScriptRoot/archive.ps1" -Commit $commit
+    Assert-ReleaseCommit
+    Invoke-CheckedGit @("tag","-a","v$newVersion",$commit,"-m","发布 v$newVersion")
+    if ((Invoke-CheckedGit @("rev-parse","refs/tags/v$newVersion^{commit}")) -cne $commit) {
+        throw "标签与归档提交不一致"
     }
-}
-
-Write-Host "=== [Agate Version Bump] ===" -ForegroundColor Cyan
-Write-Host "Current version: v$currentVersion" -ForegroundColor Gray
-Write-Host "Target version:  v$newVersion" -ForegroundColor Green
-
-# 3. Update cmd/root.go
-$resolvedPath = (Resolve-Path $rootFile).Path
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$content = [System.IO.File]::ReadAllText($resolvedPath, [System.Text.Encoding]::UTF8)
-$newContent = $content.Replace("version = `"$currentVersion`"", "version = `"$newVersion`"")
-[System.IO.File]::WriteAllText($resolvedPath, $newContent, $utf8NoBom)
-Write-Host "[+] Updated $rootFile to version $newVersion" -ForegroundColor Green
-
-# 4. Trigger cross-platform build and packaging
-Write-Host "[+] Building cross-platform archives..." -ForegroundColor Cyan
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts/archive.ps1"
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Archive packaging failed with exit code: $LASTEXITCODE"
-}
-
-Write-Host "`n[PASS] Version bump and archive completed: v$newVersion" -ForegroundColor Green
-
-if ($Release) {
-    $completedStages = @("version_update", "archive")
+    $previousPush = $env:ALLOW_AUTOMATED_PUSH
     try {
-        Write-Host "[+] Committing and pushing Release tag (v$newVersion) on branch $currentBranch..." -ForegroundColor Cyan
-        Invoke-CheckedGit -GitArgs @("add", "--", $rootFile) -StageDesc "git add $rootFile"
-        $completedStages += "git_add"
-
-        Invoke-CheckedGit -GitArgs @("commit", "-m", "chore(release): bump version to v$newVersion") -StageDesc "git commit"
-        $completedStages += "git_commit"
-
-        Invoke-CheckedGit -GitArgs @("tag", "-a", "v$newVersion", "-m", "release: v$newVersion") -StageDesc "git tag v$newVersion"
-        $completedStages += "git_tag"
-
         $env:ALLOW_AUTOMATED_PUSH = "1"
-        Invoke-CheckedGit -GitArgs @("push", "origin", $currentBranch) -StageDesc "git push origin $currentBranch"
-        $completedStages += "git_push_branch"
-
-        Invoke-CheckedGit -GitArgs @("push", "origin", "v$newVersion") -StageDesc "git push origin v$newVersion"
-        $completedStages += "git_push_tag"
-
-        Remove-Item Env:\ALLOW_AUTOMATED_PUSH -ErrorAction SilentlyContinue
-        Write-Host "[PASS] Release tag v$newVersion pushed successfully!" -ForegroundColor Green
-    } catch {
-        Remove-Item Env:\ALLOW_AUTOMATED_PUSH -ErrorAction SilentlyContinue
-        Write-Error "Release aborted! Completed stages: [$($completedStages -join ', ')]. Error: $_"
-        exit 1
-    }
+        Invoke-CheckedGit @("push","origin","${commit}:refs/heads/$branch")
+        Invoke-CheckedGit @("push","origin","refs/tags/v$newVersion")
+    } finally { $env:ALLOW_AUTOMATED_PUSH = $previousPush }
+    Write-Host "已推送标签 v$newVersion"
 } else {
-    Write-Host "[INFO] To publish this release to GitHub Releases, run:" -ForegroundColor Yellow
-    Write-Host "   git add $rootFile" -ForegroundColor Gray
-    Write-Host "   git commit -m `"chore(release): bump version to v$newVersion`"" -ForegroundColor Gray
-    Write-Host "   git tag -a `"v$newVersion`" -m `"release: v$newVersion`"" -ForegroundColor Gray
-    Write-Host '   $env:ALLOW_AUTOMATED_PUSH=1; git push origin main; git push origin v' -NoNewline -ForegroundColor Gray
-    Write-Host $newVersion -ForegroundColor Gray
+    & "$PSScriptRoot/archive.ps1"
+    Write-Host "本地版本升级完成 v$newVersion，未提交或推送"
 }

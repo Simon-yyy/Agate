@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,6 +70,9 @@ var scanCmd = &cobra.Command{
 		}
 
 		if flagWriteScan {
+			if err := harness.CheckProjectPath(".", "contexts/context.md"); err != nil {
+				return err
+			}
 			if err := appendTopologyToAgents(topo); err != nil {
 				return err
 			}
@@ -218,9 +222,31 @@ func extractPortsFromFile(path string, re *regexp.Regexp) ([]string, error) {
 	return ports, nil
 }
 
+// writeTopology 避免在扫描期间覆盖刚被用户修改的地图。
+func writeTopology(path string, old []byte, content string) error {
+	if err := harness.CheckProjectPath(".", path); err != nil {
+		return err
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, old) {
+		return fmt.Errorf("地图 %s 已变化，请重新扫描", path)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("地图必须是普通文件 %s", path)
+	}
+	return harness.WriteFileAtomic(path, []byte(content), info.Mode().Perm())
+}
+
 func appendTopologyToAgents(topo *ProjectTopology) error {
 	agentsFile := "MAP.md"
-	if _, err := os.Stat(agentsFile); os.IsNotExist(err) {
+	if _, err := os.Lstat(agentsFile); os.IsNotExist(err) {
 		// 兼容尚未迁移的旧项目。
 		if _, legacyErr := os.Stat("AGENTS.md"); legacyErr == nil {
 			agentsFile = "AGENTS.md"
@@ -229,11 +255,17 @@ func appendTopologyToAgents(topo *ProjectTopology) error {
 		}
 	}
 
+	if err := harness.CheckProjectPath(".", agentsFile); err != nil {
+		return err
+	}
 	content, err := os.ReadFile(agentsFile)
 	if err != nil {
 		return err
 	}
 
+	if agentsFile == "AGENTS.md" && !harness.IsLegacyMap(content) {
+		return fmt.Errorf("AGENTS.md 不是旧版地图，请先初始化 MAP.md")
+	}
 	var sb strings.Builder
 	sb.WriteString("\n\n<!-- agate scan autogen start -->\n")
 	sb.WriteString("## 自动扫描推导拓扑\n")
@@ -272,7 +304,7 @@ func appendTopologyToAgents(topo *ProjectTopology) error {
 		finalContent = original + sb.String()
 	}
 
-	if err := harness.WriteFileAtomic(agentsFile, []byte(finalContent), 0644); err != nil {
+	if err := writeTopology(agentsFile, content, finalContent); err != nil {
 		return fmt.Errorf("写入 MAP.md 失败: %w", err)
 	}
 
@@ -282,6 +314,9 @@ func appendTopologyToAgents(topo *ProjectTopology) error {
 
 func appendTopologyToContext(topo *ProjectTopology) error {
 	contextFile := filepath.Join("contexts", "context.md")
+	if err := harness.CheckProjectPath(".", contextFile); err != nil {
+		return err
+	}
 	if _, err := os.Stat(contextFile); os.IsNotExist(err) {
 		if _, err := harness.EnsureContext(); err != nil {
 			return fmt.Errorf("初始化 contexts/context.md 失败: %w", err)
@@ -330,7 +365,7 @@ func appendTopologyToContext(topo *ProjectTopology) error {
 		finalContent = original + sb.String()
 	}
 
-	if err := harness.WriteFileAtomic(contextFile, []byte(finalContent), 0644); err != nil {
+	if err := writeTopology(contextFile, content, finalContent); err != nil {
 		return fmt.Errorf("写入 contexts/context.md 失败: %w", err)
 	}
 

@@ -931,3 +931,22 @@ func TestR03ClaimRespectsHandoffTargetsAndBlocksEmptySession(t *testing.T) {
 		t.Fatalf("--force 抢占认领应允许覆盖并成功: %v", err)
 	}
 }
+
+func TestWorkspaceDigestHardLinkContent(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	outside := filepath.Join(t.TempDir(), "input.txt")
+	if err := os.WriteFile(outside, []byte("aa"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(dir, "input.txt")); err != nil {
+		t.Fatal(err)
+	}
+	before := ComputeWorkspaceDigest(dir)
+	if err := os.WriteFile(outside, []byte("bb"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if before == "" || before == ComputeWorkspaceDigest(dir) {
+		t.Fatal("同长度的硬链接目标内容变化必须改变摘要")
+	}
+}

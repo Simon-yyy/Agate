@@ -76,9 +76,13 @@ func (a *AntigravityAdapter) Decode(eventName string, payload []byte) (NativeEve
 		event.Kind = NativeEventSubmit
 		event.Text = prompt
 		event.TrustedUser = true
-		if stepLimit, hasStep := antigravitySubmitStepBound(body); hasStep {
+		if stepLimit, userStep, hasStep := antigravitySubmitStepBound(body, prompt); hasStep {
 			event.StepIndex = stepLimit
+			event.UserStep = userStep
 			event.HasStepBound = true
+		}
+		if body.TranscriptPath != "" {
+			event.TranscriptID = hashText(filepath.Clean(body.TranscriptPath))
 		}
 
 	case "PreToolUse":
@@ -121,6 +125,7 @@ func (a *AntigravityAdapter) Decode(eventName string, payload []byte) (NativeEve
 		event.UserInput = strings.TrimSpace(body.LastUserInput)
 		reply, replyStep := antigravityModelReplyWithStep(body)
 		event.Text = reply
+		event.FromTranscript = strings.TrimSpace(body.Response) == "" && reply != ""
 		if replyStep > 0 {
 			event.StepIndex = replyStep
 			event.HasStepBound = true
@@ -321,37 +326,53 @@ func antigravityInvocationNum(raw json.RawMessage) (int, bool) {
 	return 0, false
 }
 
-func antigravitySubmitStepBound(body antigravityEventBody) (int, bool) {
-	if limit, ok := antigravityInvocationNum(body.InitialNumSteps); ok && limit > 0 {
-		return limit, true
+func antigravitySubmitStepBound(body antigravityEventBody, prompt string) (int, int, bool) {
+	limit, hasLimit := antigravityInvocationNum(body.InitialNumSteps)
+	hasLimit = hasLimit && limit > 0
+	if hasLimit && prompt != "执行" {
+		return limit, 0, true
 	}
 	path := strings.TrimSpace(body.TranscriptPath)
 	if path == "" {
-		return 0, false
+		return limit, 0, hasLimit
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return 0, false
+		return limit, 0, hasLimit
 	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	maxIdx := 0
-	found := false
+	userIdx := 0
+	var userText string
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
 		var step struct {
-			StepIndex int `json:"step_index"`
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			Content   string `json:"content"`
 		}
-		if json.Unmarshal(line, &step) == nil && step.StepIndex > maxIdx {
+		if json.Unmarshal(line, &step) != nil || hasLimit && step.StepIndex > limit {
+			continue
+		}
+		if step.StepIndex > maxIdx {
 			maxIdx = step.StepIndex
-			found = true
+		}
+		if step.Type == "USER_INPUT" && step.StepIndex > userIdx {
+			userIdx, userText = step.StepIndex, strings.TrimSpace(step.Content)
 		}
 	}
-	return maxIdx, found && maxIdx > 0
+	if scanner.Err() != nil || userText != prompt {
+		userIdx = 0
+	}
+	if hasLimit {
+		maxIdx = limit
+	}
+	return maxIdx, userIdx, maxIdx > 0
 }
 
 func extractAntigravityTarget(args map[string]any) string {

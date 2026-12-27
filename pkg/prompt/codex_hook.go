@@ -18,6 +18,7 @@ func init() {
 }
 
 type codexEventBody struct {
+	WorkDir   string
 	SessionID string
 	TurnID    string
 	Prompt    string
@@ -36,6 +37,7 @@ func decodeCodexBody(payload []byte) (codexEventBody, error) {
 		return codexEventBody{}, fmt.Errorf("无效载荷: %w", err)
 	}
 	body := codexEventBody{
+		WorkDir:   firstMapString(raw, "cwd"),
 		SessionID: firstMapString(raw, "session_id", "sessionId"),
 		TurnID:    firstMapString(raw, "turn_id", "turnId"),
 		Prompt:    firstMapString(raw, "prompt", "user_prompt"),
@@ -56,8 +58,9 @@ func (a *CodexAdapter) Decode(eventName string, payload []byte) (NativeEvent, er
 	}
 
 	event := NativeEvent{
-		SessionID: body.SessionID,
-		TurnID:    body.TurnID,
+		ClaimedCWD: body.WorkDir,
+		SessionID:  body.SessionID,
+		TurnID:     body.TurnID,
 	}
 
 	switch eventName {
@@ -263,7 +266,7 @@ func extractTargetsFromApplyPatchStrict(input map[string]any) ([]string, error) 
 	}
 
 	const (
-		stateOutside      = iota
+		stateOutside = iota
 		stateExpectHeader
 		stateAddBody
 		stateUpdateHeader

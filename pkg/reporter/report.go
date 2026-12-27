@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"os"
@@ -15,9 +16,11 @@ import (
 	"time"
 
 	"agate/internal/templates"
+	"agate/pkg/config"
 	"agate/pkg/git"
 	"agate/pkg/guard"
 	"agate/pkg/harness"
+	"agate/pkg/verification"
 )
 
 // CheckStatus 明确区分静态审计与动态测试的执行结论
@@ -27,6 +30,18 @@ const (
 	CheckBlocked = "blocked"
 	CheckSkipped = "skipped"
 )
+
+const EvidenceSchemaVersion = "2"
+
+// PolicyDigest 仅对生效的静态规则和有序验证命令取摘要，不输出命令、配置路径和原始值。
+func PolicyDigest(cfg config.Config) string {
+	data, _ := json.Marshal(struct {
+		Guard  config.GuardConfig
+		Verify config.VerifyConfig
+	}{cfg.Guard, cfg.Verify})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 // DiffLine 表示格式化后的单行 Git Diff
 type DiffLine struct {
@@ -44,6 +59,10 @@ type ReportData struct {
 	TotalDuration  string
 	TaskContent    string
 	ContextContent string
+	ContextSource  string
+	ContextError   string
+	SchemaVersion  string
+	DiffStatus     string
 	AuditResult    *guard.AuditResult
 	AuditError     string
 	StaticStatus   string
@@ -61,6 +80,8 @@ type ReportData struct {
 	RelayRole      string
 	SnapshotDigest string
 	VerifyMode     string
+	ToolVersion    string
+	PolicyDigest   string
 	HTMLDigest     string `json:"-"`
 }
 
@@ -71,29 +92,31 @@ type ReportOptions struct {
 	Staged            bool
 	StagedBaseTreeOID string // 可选，锁定 --staged 验证时的基线树 OID
 	StagedTreeOID     string // 可选，锁定 --staged 验证时的固定 Git Tree OID
-	CommitRef      string // 可选，锁定 --commit 验证时的指定 Git 提交引用
-	GitBranch      string // 可选，冻结报告生成前的 Git 分支名
-	GitCommit      string // 可选，冻结报告生成前的 Git 短 Hash
-	SkipGuard      bool
-	Shareable      bool // 可分享 / CI 产物模式：限制私有看板原文与超长日志
-	TestOutput     string
-	TestPassed     bool
-	TestExecuted   bool
-	ForceFail      bool
-	AuditError     string
-	StaticStatus   string
-	StaticReason   string
-	DynamicStatus  string
-	DynamicReason  string
-	Duration       string
-	AuditResult    *guard.AuditResult
-	DiffBase       string
-	DiffHead       string
-	DiffSource     string
-	TaskID         string
-	RelayRole      string
-	SnapshotDigest string
-	VerifyMode     string
+	CommitRef         string // 可选，锁定 --commit 验证时的指定 Git 提交引用
+	GitBranch         string // 可选，冻结报告生成前的 Git 分支名
+	GitCommit         string // 可选，冻结报告生成前的 Git 短 Hash
+	SkipGuard         bool
+	Shareable         bool // 可分享 / CI 产物模式：限制私有看板原文与超长日志
+	TestOutput        string
+	TestPassed        bool
+	TestExecuted      bool
+	ForceFail         bool
+	AuditError        string
+	StaticStatus      string
+	StaticReason      string
+	DynamicStatus     string
+	DynamicReason     string
+	Duration          string
+	AuditResult       *guard.AuditResult
+	DiffBase          string
+	DiffHead          string
+	DiffSource        string
+	TaskID            string
+	RelayRole         string
+	SnapshotDigest    string
+	VerifyMode        string
+	ToolVersion       string
+	PolicyDigest      string
 }
 
 const maxShareableDiffLines = 600
@@ -185,7 +208,7 @@ func extractDiffHeaderPaths(sec []string) []string {
 	return paths
 }
 
-func isSensitiveDiffPath(rawPath string) bool {
+func isSensitiveDiffPath(rawPath string, shareable bool) bool {
 	p := strings.ReplaceAll(unquoteDiffPath(rawPath), "\\", "/")
 	if p == "" || p == "/dev/null" {
 		return false
@@ -200,18 +223,14 @@ func isSensitiveDiffPath(rawPath string) bool {
 		return false
 	}
 	base := path.Base(norm)
-	if base == ".env" || strings.HasPrefix(base, ".env.") {
-		switch base {
-		case ".env.example", ".env.sample", ".env.template":
-			return false
-		default:
-			return true
-		}
-	}
-	if norm == ".agate/config.local.toml" || strings.HasSuffix(norm, "/.agate/config.local.toml") {
+	// 团队策略可以受版本控制，但共享报告不得经命令配置补丁暴露原始参数。
+	if shareable && (norm == config.FileName || strings.HasSuffix(norm, "/"+config.FileName)) {
 		return true
 	}
-	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".agate.bak") {
+	if _, matched := guard.ForbiddenPrivatePath(norm); matched {
+		return true
+	}
+	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
 		return true
 	}
 	if strings.Contains(base, "id_rsa") || strings.Contains(base, "id_ed25519") {
@@ -221,11 +240,11 @@ func isSensitiveDiffPath(rawPath string) bool {
 }
 
 // isSensitiveDiffSection 逐路径核验 Diff 文件头（含 diff --git、rename/copy、---/+++），任一路径命中敏感规则即整节抑制。
-func isSensitiveDiffSection(sec []string) bool {
+func isSensitiveDiffSection(sec []string, shareable bool) bool {
 	paths := extractDiffHeaderPaths(sec)
 	if len(paths) > 0 {
 		for _, p := range paths {
-			if isSensitiveDiffPath(p) {
+			if isSensitiveDiffPath(p, shareable) {
 				return true
 			}
 		}
@@ -235,7 +254,7 @@ func isSensitiveDiffSection(sec []string) bool {
 		return false
 	}
 	lower := strings.ToLower(sec[0])
-	for _, pat := range []string{".env", ".agate/config.local.toml", ".pem", ".key", "id_rsa", "id_ed25519", ".agate.bak"} {
+	for _, pat := range []string{"task.md", "memory.md", ".env", ".agate/config.local.toml", ".pem", ".key", "id_rsa", "id_ed25519", ".agate.bak"} {
 		if strings.Contains(lower, pat) {
 			return true
 		}
@@ -245,6 +264,10 @@ func isSensitiveDiffSection(sec []string) bool {
 
 // ParseDiffLines 解析原始 git diff 文本为带类型的行流（按文件块执行多行敏感值脱敏与敏感文件抑制）
 func ParseDiffLines(rawDiff string) []DiffLine {
+	return parseDiffLines(rawDiff, false)
+}
+
+func parseDiffLines(rawDiff string, shareable bool) []DiffLine {
 	if strings.TrimSpace(rawDiff) == "" {
 		return nil
 	}
@@ -266,7 +289,7 @@ func ParseDiffLines(rawDiff string) []DiffLine {
 			continue
 		}
 		header := sec[0]
-		if strings.HasPrefix(header, "diff --git") && isSensitiveDiffSection(sec) {
+		if strings.HasPrefix(header, "diff --git") && isSensitiveDiffSection(sec, shareable) {
 			lines = append(lines, DiffLine{
 				Type:    "file",
 				Content: guard.MaskSensitiveText(header),
@@ -308,6 +331,9 @@ func sanitizeReportData(data *ReportData, shareable bool) {
 	}
 	data.TaskContent = guard.MaskSensitiveText(data.TaskContent)
 	data.ContextContent = guard.MaskSensitiveText(data.ContextContent)
+	data.ContextSource = guard.MaskSensitiveText(data.ContextSource)
+	data.ContextError = guard.MaskSensitiveText(data.ContextError)
+	data.DiffSource = guard.MaskSensitiveText(data.DiffSource)
 	data.TestOutput = guard.MaskSensitiveText(data.TestOutput)
 	data.StaticReason = guard.MaskSensitiveText(data.StaticReason)
 	data.DynamicReason = guard.MaskSensitiveText(data.DynamicReason)
@@ -400,7 +426,7 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string, b
 		if err != nil {
 			return nil, src, err.Error(), true
 		}
-		return ParseDiffLines(raw), src, "", false
+		return parseDiffLines(raw, opts.Shareable), src, "", false
 	}
 
 	if strings.TrimSpace(opts.CommitRef) != "" {
@@ -416,7 +442,7 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string, b
 		if err != nil {
 			return nil, src, err.Error(), true
 		}
-		return ParseDiffLines(raw), src, "", false
+		return parseDiffLines(raw, opts.Shareable), src, "", false
 	}
 
 	if strings.TrimSpace(opts.StagedTreeOID) != "" {
@@ -438,7 +464,7 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string, b
 		if err != nil {
 			return nil, src, err.Error(), true
 		}
-		return ParseDiffLines(raw), src, "", false
+		return parseDiffLines(raw, opts.Shareable), src, "", false
 	}
 
 	src := opts.DiffSource
@@ -453,7 +479,38 @@ func resolveDiff(root string, opts ReportOptions) ([]DiffLine, string, string, b
 	if err != nil {
 		return nil, src, err.Error(), true
 	}
-	return ParseDiffLines(raw), src, "", false
+	return parseDiffLines(raw, opts.Shareable), src, "", false
+}
+
+// readReportContext 在快照缺失文件或读取失败时绝不回退到当前工作区。
+func readReportContext(root string, opts ReportOptions) (body, source, issue string) {
+	const rel = "contexts/context.md"
+	var raw []byte
+	var err error
+	switch {
+	case opts.CommitRef != "":
+		source = "提交快照 " + opts.CommitRef
+		raw, err = guard.ReadSnapshotDocument(root, opts.CommitRef, rel)
+	case opts.StagedTreeOID != "":
+		source = "暂存树快照 " + opts.StagedTreeOID
+		raw, err = guard.ReadSnapshotDocument(root, opts.StagedTreeOID, rel)
+	case opts.DiffBase != "" && opts.DiffHead != "":
+		source = "比较目标 " + opts.DiffHead
+		raw, err = guard.ReadSnapshotDocument(root, opts.DiffHead, rel)
+	case opts.Staged:
+		source = "生成报告时的 Git 索引"
+		raw, err = guard.ReadSnapshotDocument(root, "", rel)
+	default:
+		source = "生成报告时的工作区"
+		err = harness.CheckProjectPath(root, rel)
+		if err == nil {
+			raw, err = os.ReadFile(filepath.Join(root, rel))
+		}
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", source, fmt.Sprintf("无法读取技术契约: %v", err)
+	}
+	return strings.TrimSpace(string(raw)), source, ""
 }
 
 // BuildReport 自动化采集数据、脱敏、编译并安全原子输出 HTML 报告至目标路径
@@ -477,7 +534,21 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 	// 1. 采集 Git 元数据（优先使用上游已锁定的快照元数据，避免测试期间工作树或 HEAD 漂移）
 	branch := strings.TrimSpace(opts.GitBranch)
 	commit := strings.TrimSpace(opts.GitCommit)
-	if branch == "" || commit == "" {
+	if opts.CommitRef != "" {
+		if branch == "" {
+			branch = "提交快照"
+		}
+		if commit == "" {
+			commit = opts.CommitRef
+		}
+	} else if opts.DiffBase != "" && opts.DiffHead != "" {
+		if branch == "" {
+			branch = "比较目标"
+		}
+		if commit == "" {
+			commit = opts.DiffHead
+		}
+	} else if branch == "" || commit == "" {
 		liveBranch, liveCommit, _ := git.GetGitMetadata(root)
 		if branch == "" {
 			branch = liveBranch
@@ -487,16 +558,16 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		}
 	}
 
-	// 2. 采集 TASK.md 与 contexts/context.md
+	// 2. 工作区任务仅作现场参考，契约附录必须与被测快照同源。
 	taskContent := ""
-	if taskData, err := os.ReadFile(filepath.Join(root, "TASK.md")); err == nil {
-		taskContent = strings.TrimSpace(string(taskData))
+	if opts.Shareable {
+		taskContent = "[可分享/CI 报告策略已脱敏省略私有 TASK.md 正文]"
+	} else if harness.CheckProjectPath(root, "TASK.md") == nil {
+		if taskData, err := os.ReadFile(filepath.Join(root, "TASK.md")); err == nil {
+			taskContent = strings.TrimSpace(string(taskData))
+		}
 	}
-
-	contextContent := ""
-	if ctxData, err := os.ReadFile(filepath.Join(root, "contexts", "context.md")); err == nil {
-		contextContent = strings.TrimSpace(string(ctxData))
-	}
+	contextContent, contextSource, contextError := readReportContext(root, opts)
 
 	// 3. 采集或复用 Phase 0 静态审计结果（严禁在 SkipGuard 模式下私自补跑审计覆盖上游跳过决定）
 	auditResult := opts.AuditResult
@@ -516,7 +587,14 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		}
 	} else {
 		if auditResult == nil {
-			if opts.Staged {
+			if opts.CommitRef != "" || opts.StagedTreeOID != "" || (opts.DiffBase != "" && opts.DiffHead != "") {
+				// 缺少上游冻结审计时，不能从当前工作区或实时索引补造历史证据。
+				auditResult = &guard.AuditResult{}
+				if staticStatus == "" || staticStatus == CheckPassed {
+					staticStatus = CheckSkipped
+					staticReason = "缺少目标快照的静态审计结果"
+				}
+			} else if opts.Staged {
 				if _, repoErr := git.GetGitCommonDir(root); repoErr == nil {
 					changes, chErr := git.GetStagedChanges(root)
 					if chErr != nil {
@@ -575,17 +653,19 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		}
 	}
 
-	// 6. 判定最终综合状态：唯有静态与动态检查均实际 PASS 且无失败/阻断/Diff 采集报错，方为 PASS；未失败但存在跳过或非 Git 降级项标为 PARTIAL
-	hasFailure := opts.ForceFail ||
-		staticStatus == CheckFailed || staticStatus == CheckBlocked ||
-		dynamicStatus == CheckFailed || dynamicStatus == CheckBlocked ||
-		auditResult.HasErrors() || auditError != "" ||
-		diffFailed
-	status := "PASS"
-	if hasFailure {
-		status = "FAIL"
-	} else if staticStatus != CheckPassed || dynamicStatus != CheckPassed || diffError != "" {
-		status = "PARTIAL"
+	// 6. 分别保留静态、动态和 Diff 事实，汇总失败不覆盖单项检查结果。
+	diffStatus := CheckPassed
+	if diffFailed {
+		diffStatus = CheckFailed
+	} else if diffError != "" {
+		diffStatus = CheckSkipped
+	}
+	failed := opts.ForceFail || auditResult.HasErrors() || auditError != "" || diffFailed || contextError != "" || (opts.TestExecuted && !opts.TestPassed)
+	partial := diffStatus != CheckPassed || opts.SkipGuard || !opts.TestExecuted || !opts.TestPassed
+	status := verification.OverallStatus(staticStatus, dynamicStatus, failed, partial)
+	mode := opts.VerifyMode
+	if status == "PARTIAL" && mode == "reverified" {
+		mode = "partial"
 	}
 
 	duration := opts.Duration
@@ -602,6 +682,12 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		TotalDuration:  duration,
 		TaskContent:    taskContent,
 		ContextContent: contextContent,
+		ContextSource:  contextSource,
+		ContextError:   contextError,
+		SchemaVersion:  EvidenceSchemaVersion,
+		ToolVersion:    opts.ToolVersion,
+		PolicyDigest:   opts.PolicyDigest,
+		DiffStatus:     diffStatus,
 		AuditResult:    auditResult,
 		AuditError:     auditError,
 		StaticStatus:   staticStatus,
@@ -618,7 +704,7 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		TaskID:         opts.TaskID,
 		RelayRole:      opts.RelayRole,
 		SnapshotDigest: opts.SnapshotDigest,
-		VerifyMode:     opts.VerifyMode,
+		VerifyMode:     mode,
 	}
 
 	// 在组装层先按当前模式集中脱敏和内容限制
@@ -637,6 +723,9 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 	outPath := opts.OutputFile
 	if outPath == "" {
 		reviewsDir := filepath.Join(root, ".ai-memory", "reviews")
+		if err := harness.CheckProjectPath(root, ".ai-memory/reviews"); err != nil {
+			return "", nil, err
+		}
 		if err := os.MkdirAll(reviewsDir, 0755); err != nil {
 			return "", nil, fmt.Errorf("创建审查报告目录失败 [%s]: %w", reviewsDir, err)
 		}
@@ -648,7 +737,12 @@ func BuildReport(opts ReportOptions) (string, *ReportData, error) {
 		}
 	}
 
-	// 9. 崩溃安全原子写入
+	// 9. 默认归档位置始终属于项目，显式 export -o 仍允许用户选择项目外的路径。
+	if opts.OutputFile == "" {
+		if err := harness.CheckProjectPath(root, filepath.Join(".ai-memory", "reviews", filepath.Base(outPath))); err != nil {
+			return "", nil, err
+		}
+	}
 	if err := harness.WriteFileAtomic(outPath, []byte(htmlContent), 0644); err != nil {
 		return "", nil, fmt.Errorf("落盘审查报告文件失败 [%s]: %w", outPath, err)
 	}

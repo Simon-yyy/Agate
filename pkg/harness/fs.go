@@ -63,7 +63,7 @@ func WriteFileAtomic(dst string, content []byte, perm os.FileMode) error {
 	}
 
 	// 4. 原子重命名替换目标文件。访问拒绝时短重试；仍失败则保留原目标文件。
-	if err := replaceAtomicFile(tmpName, dst); err != nil {
+	if err := ReplaceAtomicFile(tmpName, dst); err != nil {
 		return fmt.Errorf("原子重命名替换目标文件失败 [%s -> %s]: %w", tmpName, dst, err)
 	}
 
@@ -71,40 +71,21 @@ func WriteFileAtomic(dst string, content []byte, perm os.FileMode) error {
 	return nil
 }
 
-// replaceAtomicFile 用临时文件替换目标。Windows 上的短暂占用会重试，最终失败时不删除原文件。
-func replaceAtomicFile(tmpName, dst string) error {
+// ReplaceAtomicFile 用临时文件替换目标。Windows 上的短暂占用会重试，最终失败时不删除原文件。
+func ReplaceAtomicFile(tmpName, dst string) error {
 	attempts := 1
 	if runtime.GOOS == "windows" {
 		attempts = 4
 	}
 	var last error
 	for i := 0; i < attempts; i++ {
-		last = replaceAtomicFileOnce(tmpName, dst)
+		last = os.Rename(tmpName, dst)
 		if last == nil || !isTransientReplaceError(last) || i == attempts-1 {
 			return last
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	return last
-}
-
-func replaceAtomicFileOnce(tmpName, dst string) error {
-	if err := os.Rename(tmpName, dst); err == nil {
-		return nil
-	} else if runtime.GOOS != "windows" {
-		return err
-	}
-	backup := dst + ".replacing"
-	_ = os.Remove(backup)
-	if err := os.Rename(dst, backup); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Rename(backup, dst)
-		return err
-	}
-	_ = os.Remove(backup)
-	return nil
 }
 
 func isTransientReplaceError(err error) bool {

@@ -26,7 +26,7 @@ func TestScanDeterministicOrdering(t *testing.T) {
 	_ = os.WriteFile(filepath.Join("subservice", "application.yml"), []byte("server:\n  port: 8081\n"), 0644)
 
 	// 创建初始 AGENTS.md 与 contexts/context.md
-	_ = os.WriteFile("AGENTS.md", []byte("# Project\n"), 0644)
+	_ = os.WriteFile("AGENTS.md", []byte("# 项目模块地图\n"), 0644)
 	_ = os.MkdirAll("contexts", 0755)
 	_ = os.WriteFile(filepath.Join("contexts", "context.md"), []byte("# Context\n"), 0644)
 
@@ -78,5 +78,30 @@ func TestScanDeterministicOrdering(t *testing.T) {
 		if string(contextN) != string(context1) {
 			t.Errorf("第 %d 次写入 context.md 产生非幂等差异!", i+1)
 		}
+	}
+}
+
+func TestScanRefusesStaleOrManagedMap(t *testing.T) {
+	d := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(d); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+	rules := []byte("# 项目模块地图\n<!-- agate:codex-rules:start -->\n")
+	if err := os.WriteFile("AGENTS.md", rules, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendTopologyToAgents(&ProjectTopology{}); err == nil {
+		t.Fatal("不能修改受管规约入口")
+	}
+	if err := writeTopology("AGENTS.md", nil, "bad"); err == nil {
+		t.Fatal("必须拒绝覆盖过期快照")
+	}
+	if data, err := os.ReadFile("AGENTS.md"); err != nil || string(data) != string(rules) {
+		t.Error("原文发生变化")
 	}
 }

@@ -1,8 +1,10 @@
+> **已归档方案 · 2026-12-27 归档**　本文保留当时的判断和任务清单。旧命令、验收勾选和行号仅供追溯，个人路径已泛化。请按 [当前手册](../../INDEX.md) 操作，宿主状态见 [兼容性矩阵](../../COMPATIBILITY.md)。
+
 # HarnessGate 宿主自动识别与 Cursor 门禁修复实施方案
 
 日期：2026-11-19（北京时间）
 
-状态：部分实现，多宿主原生接入尚未通过验收。当前缺项见[问题与回归记录](harnessgate-session-findings-2026-11-19.md#912-当前未关闭问题与验收清单2026-11-20)。
+状态：部分实现，多宿主原生接入尚未通过验收。当前缺项见[问题与回归记录](../retrospectives/harnessgate-session-findings-2026-11-19.md#912-当前未关闭问题与验收清单2026-11-20)。
 
 **目标**：用户运行 `agate init` 时，Agate 尽可能识别当前宿主。有可靠的唯一结果和有效的工具档案时，自动写入对应规则入口。结果不足或冲突时，解释原因并提示 `agate init -t <工具名>`。新 Agent 可用可复用档案接入。Cursor 则分别验证请求交付、诊断状态、用户确认和写入前拦截。
 
@@ -10,19 +12,19 @@
 
 **技术栈**：Go、Cobra、现有 TOML 配置、Cursor 原生 Hook。建议先扩展已有的 `profile add`，让自定义进程条件通过现有配置机制端到端生效。
 
-**依据**：[问题与回归记录](harnessgate-session-findings-2026-11-19.md) · [前一版实施方案](superpowers/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md)
+**依据**：[问题与回归记录](../retrospectives/harnessgate-session-findings-2026-11-19.md) · [前一版实施方案](2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md)
 
 ## 1. 当前基线与实施边界
 
 - 当前工作树已有 Antigravity 进程匹配、`ProcessNames` 字段和部分只读分类的未提交改动。开始实施前记录 `git status --short`、`git rev-parse HEAD` 和相关差异，基于当前工作树续改。
-- 「灵动岛」的 `.gemini/GEMINI.md` 已核对正文与 SHA-256，均和新版全局规则一致。该项目剩余工作是验证 Antigravity 实际加载和行为。
+- 「示例项目」的 `.gemini/GEMINI.md` 已核对正文与 SHA-256，均和新版全局规则一致。该项目剩余工作是验证 Antigravity 实际加载和行为。
 - 当前 Cursor 项目配置注册了提交事件与工具调用后事件。观察到的请求记录缺少模型读取证据，写入前 Hook 尚未启用。
 - 依据真实宿主信号登记进程名。进程名是当前 Editor 的证据，Runner 仍采用现有专用会话信号。保留显式 `-t`、项目或本机已配置的默认目标、规则路径校验、Git 跟踪保护及预览行为。
 - 业务写入、任务状态写入、构建和测试均按已有授权处理。实机验收使用临时项目。更新用户安装的二进制、项目配置或客户端 Hook 时，核对对应操作的授权。
 
 ## 2. 任务一：贯通工具档案的进程自动识别
 
-**涉及文件**：[配置加载与保存](../pkg/config/config.go#L343) · [档案命令](../cmd/profile.go#L117) · [档案定义与校验](../pkg/agent/profile.go#L12) · [进程匹配](../pkg/agent/collector.go#L50) · [候选仲裁](../pkg/agent/registry.go#L65)
+**涉及文件**：[配置加载与保存](../../../pkg/config/config.go)（原位置 L343） · [档案命令](../../../cmd/profile.go)（原位置 L117） · [档案定义与校验](../../../pkg/agent/profile.go)（原位置 L12） · [进程匹配](../../../pkg/agent/collector.go)（原位置 L50） · [候选仲裁](../../../pkg/agent/registry.go)（原位置 L65）
 
 - [ ] 在 `pkg/config/config.go` 增加 `process_names` 字段的 TOML 读写。复用原有数组解析及序列化逻辑，覆盖项目、本机和用户全局配置的加载与保存。旧档案缺少字段时，沿用环境变量和终端标识的识别行为。
 - [ ] 在 `cmd/profile.go` 为 `profile add` 增加可重复指定的 `--process-name`，将其传入现有档案验证与持久化入口。验证字段接受可执行文件名，拒绝路径、通配符、控制字符和空值。匹配时按目标平台的规则规范化名称。
@@ -34,7 +36,7 @@
 
 ## 3. 任务二：可靠识别时分发，失败时提示手动参数
 
-**涉及文件**：[初始化编排](../cmd/init.go#L67) · [目标解析](../pkg/adapter/adapter.go#L86) · [分发计划](../pkg/adapter/plan.go#L136)
+**涉及文件**：[初始化编排](../../../cmd/init.go)（原位置 L67） · [目标解析](../../../pkg/adapter/adapter.go)（原位置 L86） · [分发计划](../../../pkg/adapter/plan.go)（原位置 L136）
 
 - [ ] 保留显式 `-t` 与配置中的默认装配集合。两者都没有时，复用一次当前环境检测。只有得到可靠且唯一的目标和有效档案才建立自动分发计划。
 - [ ] 将宿主未知、候选冲突、已识别但没有规则档案分开处理。诊断输出说明缺项和候选，给出 `agate init -t <工具名>` 用法。工具尚未注册时，提示先补档案，可用 `agate profile list` 查看已有目标。
@@ -46,7 +48,7 @@
 
 ## 4. 任务三：验收 Cursor 的请求触发与上下文交付
 
-**涉及文件**：[Cursor 事件处理](../pkg/prompt/cursor_hook.go#L75) · [请求状态](../pkg/prompt/workflow.go#L26) · [项目前两项 Hook](../.cursor/hooks.json#L4)
+**涉及文件**：[Cursor 事件处理](../../../pkg/prompt/cursor_hook.go)（原位置 L75） · [请求状态](../../../pkg/prompt/workflow.go)（原位置 L26） · 项目前两项 Hook（当时的本机配置）
 
 - [ ] 核对 Cursor 版本、项目实际加载的 Hook 配置和调用的二进制。保持提交事件触发编译、读取事件记录交付的协议。将实机验证所见的事件字段按最小范围记录。
 - [ ] 补齐已获准修改的常驻项目规则，让模型能根据当前请求定位并读取本次上下文产物。核对会话、请求与工作区的关联方法，避免读取旧请求或另一工作区的产物。
@@ -58,7 +60,7 @@
 
 ## 5. 任务四：精细化写入检查并绑定用户确认
 
-**涉及文件**：[写入前检查](../pkg/prompt/cursor_hook.go#L136) · [Shell 分类](../pkg/prompt/cursor_hook.go#L252) · [诊断门禁](../pkg/prompt/workflow.go#L52)
+**涉及文件**：[写入前检查](../../../pkg/prompt/cursor_hook.go)（原位置 L136） · [Shell 分类](../../../pkg/prompt/cursor_hook.go)（原位置 L252） · [诊断门禁](../../../pkg/prompt/workflow.go)（原位置 L52）
 
 - [ ] 用宿主提供的结构化只读工具支持前置调查，例如原生读取、目录浏览和搜索。Shell 分支只允许可可靠验证的具体只读操作。去掉对整类 `agate`、Git 或 `go test` 的只读前缀放行。不能可靠判定边界的 Shell 请求按普通受控操作处理。
 - [ ] 将上下文交付、诊断状态和用户确认分别记录。用户确认绑定工作区、会话、当前方案标识和规范化目标范围。新任务、纠偏或方案范围改变时，使此前确认对变化后的方案失效。
@@ -71,10 +73,10 @@
 
 ## 6. 验收执行顺序与证据
 
-已有 Cursor 实测记录、客户端版本与专用二进制的覆盖范围见[问题文档第 8 节](harnessgate-session-findings-2026-11-19.md#8-cursor-真实会话验收)。
+已有 Cursor 实测记录、客户端版本与专用二进制的覆盖范围见[问题文档第 8 节](../retrospectives/harnessgate-session-findings-2026-11-19.md#8-cursor-真实会话验收)。
 
 1. **完成任务一和任务二，再交付宿主识别。** 用同一新产物在真实 Cursor、Antigravity 及一个编译时未内置的 Agent 环境验证自动初始化。临时项目没有预设 `agent.targets` 或已有入口。先运行 `detect --explain` 和 `init --dry-run`，确认选择依据为「当前 Agent 环境」，再运行无参数 `agate init` 验证文件落盘。加测可靠识别失败、提示手动选择及显式 `-t` 重试。
-2. **验证「灵动岛」加载。** 先核对本机会话使用的规则版本，再在新的 Antigravity 会话发出只读排查请求。记录实际可取得的加载证据。只能观察模型输出时，记录为行为测试。规则正文和 SHA-256 一致已核对，可直接进入该步骤。
+2. **验证「示例项目」加载。** 先核对本机会话使用的规则版本，再在新的 Antigravity 会话发出只读排查请求。记录实际可取得的加载证据。只能观察模型输出时，记录为行为测试。规则正文和 SHA-256 一致已核对，可直接进入该步骤。
 3. **完成任务三后再验收任务四。** 保存真实会话的编译、交付、诊断、确认及工具决定。分别登记可观测的聊天答复约束和可实测的工具拦截。
 4. **汇总交付。** 保存二进制路径和版本、客户端版本、工具档案来源、规则来源及摘要、脱敏输出和各用例结果。实现完成后更新 `MAP.md`、`contexts/context.md` 及实施状态。若某项不可验证，记录原因和实际覆盖范围。
 
@@ -112,7 +114,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Agate 自检未通过' }
 
 **技术栈**　现有 Go、Cobra、TOML、JSON、Git 私有目录及客户端原生 Hook。使用仓库现有依赖。
 
-**依据**　[项目地图](../MAP.md) · [技术契约](../contexts/context.md) · [0.6.0 原生入口](../pkg/prompt/cursor_hook.go#L54)
+**依据**　[项目地图](../../../MAP.md) · [技术契约](../../../contexts/context.md) · [0.6.0 原生入口](../../../pkg/prompt/cursor_hook.go)（原位置 L54）
 
 ### 8.1 现状与交付要求
 
@@ -353,7 +355,7 @@ func HandleNativeEvent(opts NativeEventOptions) (NativeEventResult, error)
 
 ## 9. 当前修复实施顺序
 
-按[当前未关闭问题与验收清单](harnessgate-session-findings-2026-11-19.md#912-当前未关闭问题与验收清单2026-11-20)安排工作。每项的复现、影响和历次结果见问题文档。
+按[当前未关闭问题与验收清单](../retrospectives/harnessgate-session-findings-2026-11-19.md#912-当前未关闭问题与验收清单2026-11-20)安排工作。每项的复现、影响和历次结果见问题文档。
 
 | 顺序 | 修改位置和实施步骤 | 验证 |
 | --- | --- | --- |

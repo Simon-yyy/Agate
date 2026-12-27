@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"agate/pkg/adapter"
@@ -74,9 +73,11 @@ var hookStatusCmd = &cobra.Command{
 		}
 		cmd.Printf("  • core.hooksPath: \033[96m%s\033[0m\n", hooksPathDesc)
 
-		printHookLine := func(name string, exists, isAgate bool) {
+		printHookLine := func(name string, exists, isAgate, current bool) {
 			if !exists {
 				cmd.Printf("  • %-12s: \033[90m未安装\033[0m\n", name)
+			} else if isAgate && !current {
+				cmd.Printf("  • %-12s: \033[93mAgate 脚本与当前版本不一致，审阅后请重新安装\033[0m\n", name)
 			} else if isAgate {
 				cmd.Printf("  • %-12s: \033[92m已挂载 (Agate 托管)\033[0m\n", name)
 			} else {
@@ -84,8 +85,8 @@ var hookStatusCmd = &cobra.Command{
 			}
 		}
 
-		printHookLine("pre-commit", status.PreCommitExists, status.PreCommitAgate)
-		printHookLine("pre-push", status.PrePushExists, status.PrePushAgate)
+		printHookLine("pre-commit", status.PreCommitExists, status.PreCommitAgate, status.PreCommitCurrent)
+		printHookLine("pre-push", status.PrePushExists, status.PrePushAgate, status.PrePushCurrent)
 		return nil
 	},
 }
@@ -104,7 +105,7 @@ var hookNativeStatusCmd = &cobra.Command{
 	Short: "查看各宿主原生 Hook 装配与阻塞状态",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		root, err := os.Getwd()
+		root, err := resolveProjectRoot()
 		if err != nil {
 			return err
 		}
@@ -113,12 +114,19 @@ var hookNativeStatusCmd = &cobra.Command{
 			return err
 		}
 		cmd.Println("=== [原生 Hook 状态] ===")
+		cmd.Println("仅检查配置文件。客户端加载、事件到达、版本与通道验收均未在此命令中验证。")
 		for _, st := range list {
 			state := "未安装"
 			if st.Blocked {
 				state = "阻塞"
-			} else if st.Exists && st.HasAgate {
-				state = "已托管"
+			} else if st.Exists && (st.HasAgate || len(st.UnmanagedEvents) > 0) {
+				state = fmt.Sprintf("已托管 %d/%d", len(st.ManagedEvents), st.ExpectedEvents)
+				if len(st.UnmanagedEvents) > 0 {
+					state += "，发现未托管或手改调用 " + strings.Join(st.UnmanagedEvents, ", ")
+				}
+				if len(st.MissingEvents) > 0 {
+					state += "，缺少受管事件 " + strings.Join(st.MissingEvents, ", ")
+				}
 			} else if st.Exists {
 				state = "已存在(无 Agate 条目)"
 			}
@@ -153,11 +161,17 @@ var hookNativeRollbackCmd = &cobra.Command{
 		if !ok {
 			return &UsageError{Err: fmt.Errorf("未知宿主 %q", hostName)}
 		}
-		root, err := os.Getwd()
+		root, err := resolveProjectRoot()
 		if err != nil {
 			return err
 		}
-		removed, err := adapter.RollbackNativeHooksCount(root, kind)
+		path, err := adapter.NativeHookPath(root, kind)
+		if err != nil {
+			return err
+		}
+		cmd.Printf("[回退目标] %s\n", path)
+		allowTracked, _ := cmd.Flags().GetBool("allow-tracked")
+		removed, err := adapter.RollbackNativeHooksWithOptions(root, kind, allowTracked)
 		if err != nil {
 			return err
 		}
@@ -172,6 +186,7 @@ var hookNativeRollbackCmd = &cobra.Command{
 
 func init() {
 	hookNativeRollbackCmd.Flags().String("host", "", "要回退的宿主名称（cursor/claude/codex/windsurf/antigravity）")
+	hookNativeRollbackCmd.Flags().Bool("allow-tracked", false, "允许回退 Git 已跟踪配置内未经修改的受管条目")
 	hookNativeCmd.AddCommand(hookNativeStatusCmd)
 	hookNativeCmd.AddCommand(hookNativeRollbackCmd)
 	hookCmd.AddCommand(hookInstallCmd)

@@ -1,4 +1,5 @@
 @echo off
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 
 echo === [Agate 本地自检] ===
@@ -46,18 +47,35 @@ if not "%GO_BIN%"=="" (
 if not "%HAS_GO%"=="1" goto :no_toolchain
 
 echo 正在运行单元测试套件...
-"%GO_CMD%" test -mod=vendor -v ./...
+call "%GO_CMD%" test -mod=vendor -v ./...
 if errorlevel 1 (
     echo [FAIL] 单元测试执行失败
     exit /b 1
 )
 echo 正在验证主程序构建编译...
-"%GO_CMD%" build -mod=vendor -o "%TEMP%\agate_verify_test.exe" main.go
-if errorlevel 1 (
+if not defined TEMP exit /b 1
+if not exist "%TEMP%\." exit /b 1
+set "VERIFY_ID="
+for /f %%G in ('powershell.exe -NoProfile -NonInteractive -Command "[guid]::NewGuid().ToString()"') do set "VERIFY_ID=%%G"
+if not defined VERIFY_ID exit /b 1
+set "VERIFY_DIR=%TEMP%\agate-verify-%VERIFY_ID%"
+mkdir "%VERIFY_DIR%" 2>nul || (
+    echo [FAIL] 无法独占创建构建临时目录
+    exit /b 1
+)
+set "VERIFY_BIN=%VERIFY_DIR%\agate.exe"
+if exist "%VERIFY_BIN%" exit /b 1
+call "%GO_CMD%" build -mod=vendor -o "%VERIFY_BIN%" main.go
+set "BUILD_RESULT=%ERRORLEVEL%"
+if not exist "%VERIFY_BIN%" set "BUILD_RESULT=1"
+for %%F in ("%VERIFY_BIN%") do set "VERIFY_ATTR=%%~aF"
+if "%VERIFY_ATTR:~0,1%"=="d" exit /b 1
+if exist "%VERIFY_BIN%" del /q "%VERIFY_BIN%"
+rmdir "%VERIFY_DIR%" || exit /b 1
+if not "%BUILD_RESULT%"=="0" (
     echo [FAIL] 主程序编译失败
     exit /b 1
 )
-if exist "%TEMP%\agate_verify_test.exe" del /f /q "%TEMP%\agate_verify_test.exe"
 
 echo [PASS] 本地交付物校验通过，结构完备
 exit /b 0

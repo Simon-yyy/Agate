@@ -8,6 +8,7 @@ import (
 	"agate/pkg/git"
 	"agate/pkg/guard"
 	"agate/pkg/relay"
+	"agate/pkg/reporter"
 
 	"github.com/spf13/cobra"
 )
@@ -76,6 +77,7 @@ var taskStatusCmd = &cobra.Command{
 			digest = "none"
 		}
 		cmd.Printf("  快照指纹: %s\n", digest)
+		cmd.Printf("  验证模式: %s\n", res.Manifest.VerifyMode)
 		cmd.Printf("  更新时间: %s\n", res.Manifest.UpdatedAt)
 
 		if res.Lock != nil {
@@ -192,6 +194,8 @@ var taskHandoverCmd = &cobra.Command{
 			Note:         flagTaskNote,
 			SkipVerify:   flagTaskSkipVerify,
 			Force:        flagTaskForce,
+			ToolVersion:  version,
+			PolicyDigest: reporter.PolicyDigest(cfg),
 		}
 		baseline, err := relay.PreflightHandoverBaseline(handoverOpts)
 		if err != nil {
@@ -205,8 +209,11 @@ var taskHandoverCmd = &cobra.Command{
 		var testPassed = false
 		var testExecuted = false
 		var testOutput = ""
+		var generation string
 		if !flagTaskSkipVerify {
-			streak, streakErr := verifyFailureStreakE(workDir)
+			var streak int
+			var streakErr error
+			streak, generation, streakErr = beginVerification(workDir)
 			if streakErr != nil {
 				return streakErr
 			}
@@ -224,14 +231,14 @@ var taskHandoverCmd = &cobra.Command{
 				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
 				return fmt.Errorf("交接拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
 			}
-			outcome := runDynamicTestsWithOutcome(workDir, cfg.Guard.Strict)
+			outcome := runDynamicTestsWithConfig(workDir, cfg.Guard.Strict, cfg.Verify)
 			if outcome.Err != nil || !outcome.Passed {
 				newStreak, recErr := recordVerifyFailureE(workDir)
 				if recErr != nil {
 					return recErr
 				}
 				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
-				return fmt.Errorf("交接拒绝: 动态自检未通过 (%s)", outcome.Summary)
+				return fmt.Errorf("交接拒绝: 动态自检未通过 (%s)", guard.MaskSensitiveText(outcome.Summary))
 			}
 			testExecuted = !outcome.Skipped
 			testPassed = outcome.Passed
@@ -248,15 +255,15 @@ var taskHandoverCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("任务交接失败: %w", err)
 		}
-		if !flagTaskSkipVerify && testExecuted && testPassed {
-			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
+		if manifest.VerifyMode == "reverified" && !flagTaskSkipVerify && testExecuted && testPassed {
+			if clrErr := recordCurrentSuccessE(workDir, generation); clrErr != nil {
 				return clrErr
 			}
 		}
 
 		cmd.Printf("  \033[92m[✓] 任务交接就绪！状态已流转为 [HANDOVER_READY]\033[0m\n")
 		cmd.Printf("  指定接棒目标: \033[1m%s\033[0m (角色: %s -> %s)\n", manifest.NextAgent, manifest.CurrentRole, manifest.NextRole)
-		cmd.Printf("  可核验证明单: \033[94m%s\033[0m\n", reportPath)
+		cmd.Printf("  审查报告: \033[94m%s\033[0m (verify_mode=%s)\n", reportPath, manifest.VerifyMode)
 		cmd.Printf("  租约锁已释放，请切换至接棒工具执行 \033[93magate task resume\033[0m\n")
 		return nil
 	},
@@ -344,6 +351,8 @@ var taskDoneCmd = &cobra.Command{
 			Note:         flagTaskNote,
 			SkipVerify:   flagTaskSkipVerify,
 			Force:        flagTaskForce,
+			ToolVersion:  version,
+			PolicyDigest: reporter.PolicyDigest(cfg),
 		}
 		baseline, err := relay.PreflightDoneBaseline(doneOpts)
 		if err != nil {
@@ -357,8 +366,11 @@ var taskDoneCmd = &cobra.Command{
 		var testPassed = false
 		var testExecuted = false
 		var testOutput = ""
+		var generation string
 		if !flagTaskSkipVerify {
-			streak, streakErr := verifyFailureStreakE(workDir)
+			var streak int
+			var streakErr error
+			streak, generation, streakErr = beginVerification(workDir)
 			if streakErr != nil {
 				return streakErr
 			}
@@ -376,14 +388,14 @@ var taskDoneCmd = &cobra.Command{
 				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
 				return fmt.Errorf("交付被拒绝: Phase 0 门禁自检未通过，发现 %d 处阻断违规项", len(auditResult.Violations))
 			}
-			outcome := runDynamicTestsWithOutcome(workDir, cfg.Guard.Strict)
+			outcome := runDynamicTestsWithConfig(workDir, cfg.Guard.Strict, cfg.Verify)
 			if outcome.Err != nil || !outcome.Passed {
 				newStreak, recErr := recordVerifyFailureE(workDir)
 				if recErr != nil {
 					return recErr
 				}
 				printCircuitBreakerWarning(cmd.OutOrStdout(), newStreak)
-				return fmt.Errorf("交付被拒绝: 动态自检未通过 (%s)", outcome.Summary)
+				return fmt.Errorf("交付被拒绝: 动态自检未通过 (%s)", guard.MaskSensitiveText(outcome.Summary))
 			}
 			testExecuted = !outcome.Skipped
 			testPassed = outcome.Passed
@@ -400,8 +412,8 @@ var taskDoneCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("任务归档失败: %w", err)
 		}
-		if !flagTaskSkipVerify && testExecuted && testPassed {
-			if clrErr := recordVerifySuccessE(workDir); clrErr != nil {
+		if manifest.VerifyMode == "reverified" && !flagTaskSkipVerify && testExecuted && testPassed {
+			if clrErr := recordCurrentSuccessE(workDir, generation); clrErr != nil {
 				return clrErr
 			}
 		}
@@ -411,12 +423,15 @@ var taskDoneCmd = &cobra.Command{
 			cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]\033[0m\n")
 			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
 			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
-			cmd.Printf("  租约锁已彻底释放，工程已通过完整静态与动态自检，具备正式上线/合并条件。\033[0m\n")
+			cmd.Printf("  租约锁已彻底释放，工程已通过完整静态与动态自检，本次物证仅用于代码验收，发布和部署需另行授权。\033[0m\n")
 		case "reused":
-			cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]（已核验并复用测试角色完整验收物证）\033[0m\n")
+			cmd.Printf("  \033[92m[✓] 任务已终态交付！状态流转为 [DONE]（已核验并复用测试角色完整验收物证，本次未重新执行）\033[0m\n")
 			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)
 			cmd.Printf("  交付证明单: \033[94m%s\033[0m\n", reportPath)
 			cmd.Printf("  租约锁已彻底释放，前序测试验收物证与当前快照校验一致。\033[0m\n")
+		case "partial":
+			cmd.Printf("  [!] 任务已归档为 [DONE]（PARTIAL：静态和动态检查通过，缺少 Git 差异物证），不可作为完整验收凭据。\n")
+			cmd.Printf("  任务编号: %s (%s)\n  审查报告: %s\n", manifest.TaskId, manifest.Title, reportPath)
 		case "static_only":
 			cmd.Printf("  \033[93m[!] 任务已归档为 [DONE]（PARTIAL：仅完成静态合规检查，未执行动态测试）\033[0m\n")
 			cmd.Printf("  任务编号: %s (%s)\n", manifest.TaskId, manifest.Title)

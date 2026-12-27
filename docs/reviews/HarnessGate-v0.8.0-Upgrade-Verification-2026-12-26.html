@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HarnessGate v0.8.0 本地升级验收报告 · 2026-12-26 验收 · 2026-12-27 补测与重新打包</title>
+<style>
+:root{--ink:#132e3b;--muted:#4d6570;--line:#cbd8d9;--green:#066455;--amber:#8b4a0e;--paper:#fff;--wash:#f0f5f4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--wash);font:16px/1.72 system-ui,"Microsoft YaHei",sans-serif;color:var(--ink)}
+main{width:min(100%,1040px);margin:auto;padding:36px 30px 52px}
+a{color:var(--green);text-underline-offset:4px}
+header{background:#113744;color:white;padding:32px 38px 26px;border-top:6px solid #49c6a4}
+.top{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#bfe7de;font-size:.88rem;letter-spacing:.04em}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.32;letter-spacing:-.02em;margin:22px 0 10px}
+header p{color:#e5f2f0;max-width:47em}
+header a{color:#bfe7de}
+#build .archives{margin-top:10px}
+#build details .archives{border-left:3px solid var(--line);padding-left:10px}
+nav{display:flex;gap:12px 28px;flex-wrap:wrap;background:var(--paper);padding:13px 36px;font-size:.91rem;border-bottom:1px solid var(--line)}
+section{background:var(--paper);padding:28px 36px 30px;border-bottom:1px solid var(--line)}
+h2{font-size:1.3rem;line-height:1.46;margin-bottom:16px}
+h2 span{color:var(--green);font:600 .9em ui-monospace,monospace;margin-right:12px}
+h3{font-size:1rem;margin:18px 0 5px}
+summary{cursor:pointer;font-weight:600;color:var(--green)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);background:var(--wash);margin-bottom:16px}
+.stats div{padding:12px 16px}
+.stats b{display:block;font:650 1.8rem/1.3 ui-monospace,monospace;color:var(--green)}
+.stats div:last-child b{color:var(--amber)}
+small,footer,.note{font-size:.89rem;color:var(--muted)}
+p+p,details{margin-top:11px}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:.95rem}
+td,th{border-bottom:1px solid var(--line);padding:11px 12px;vertical-align:top}
+tr:last-child td,tr:last-child th{border:0}
+thead th{background:var(--wash);font-size:.86rem}
+tbody th{width:22%;padding-left:0}
+td:last-child{padding-right:0}
+ul{padding-left:1.3em;margin:6px 0}
+li+li{margin-top:6px}
+code{font:.92em/1.6 "Cascadia Mono",Consolas,monospace;overflow-wrap:anywhere}
+aside{margin-top:16px;border-left:3px solid var(--green);padding:10px 16px;background:var(--wash)}
+aside strong,.result{color:var(--green)}
+.result{font-weight:650;white-space:nowrap}
+#symlink-retest table{margin:16px 0}
+#symlink-retest th:first-child{width:auto}
+#symlink-retest thead th:not(:first-child),#symlink-retest td{width:15%;text-align:center;white-space:nowrap;padding-inline:6px}
+#symlink-retest th small{display:block;font-weight:400;margin-top:3px}
+#symlink-retest li{break-inside:avoid}
+#symlink-retest li span{display:block;font-size:.91rem;color:var(--muted);font-variant-numeric:tabular-nums}
+#symlink-retest li code{display:block}
+#symlink-retest .hash{margin-top:6px}
+.hash{font-size:.91rem;display:block;color:var(--muted);overflow-wrap:anywhere}
+.archives{display:grid;gap:11px;margin-top:18px}
+.archives article{padding:11px 15px;background:var(--wash)}
+.archives strong{margin-right:14px}
+footer{padding:18px 2px}
+@media(max-width:650px){body{font-size:15px}main{padding:0}header,section,nav,footer{padding:20px}nav{gap:10px 20px}.stats{grid-template-columns:repeat(2,1fr)}tbody th{width:28%}td,th{padding:9px 6px}.archives strong{display:block}}
+@media print{body{font-size:10pt;background:white}main{width:100%;padding:0}header{background:white;color:var(--ink);padding:12px 0}header p,header a,.top{color:var(--ink)}nav{display:none}section{padding:14px 0}article,tr,aside,.stats{break-inside:avoid}h2,h3{break-after:avoid}a{text-decoration:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="top"><strong>HarnessGate · Agate CLI</strong><span>升级验收 <time datetime="2026-12-26">2026-12-26</time>　补测与重新打包 <time datetime="2026-12-27">2026-12-27</time></span></div>
+<h1>v0.8.0 本地升级验收报告</h1>
+<p>12 月 26 日，本机从 v0.7.1 升级至 v0.8.0。12 月 27 日，四个平台的程序均已重新打包，Windows 严格自检通过。本机安装的程序与新归档一致，无需重装。<a href="#build">查看本次构建与校验值</a></p>
+</header>
+<nav aria-label="章节"><a href="#tests">验证结果</a><a href="#scope">升级范围</a><a href="#events">事件回放</a><a href="#build">重新打包</a><a href="#symlink-retest">符号链接补测</a><a href="#limits">验收边界</a></nav>
+<section id="tests">
+<h2><span>01</span>Windows 全量验证 · 2026-12-26</h2>
+<div class="stats">
+<div><b>PASS</b><small>严格自检</small></div>
+<div><b>482</b><small>测试通过</small></div>
+<div><b>0</b><small>测试失败</small></div>
+<div><b>4</b><small>全量运行时跳过</small></div>
+</div>
+<p>在 Windows amd64 上使用 Go 1.27.1 和 Git Bash，执行 <code>go test -json -mod=vendor -count=1 ./...</code>。计数包含子测试，不含包级结果。<code>go vet -mod=vendor ./...</code> 与 <code>git diff --check</code> 均通过。</p>
+<p>安装后执行 <code>agate verify --strict --report</code>，禁用测试结果缓存。版本为 <code>0.8.0</code>，静态检查、动态检查和差异采集均通过，<code>verify.cmd</code> 完成主程序编译校验。</p>
+<aside><strong>原先跳过的 4 项均已在 Windows 单独补测通过。</strong> Bash 不可用时的回退用例在默认环境通过。12 月 27 日，另 3 项符号链接测试在临时管理员权限下连续三轮通过。上方保留 12 月 26 日的全量运行计数。<a href="#symlink-retest">对照 Windows 和 Linux 补测结果</a></aside>
+</section>
+<section id="scope">
+<h2><span>02</span>12 月 26 日升级时的变更</h2>
+<table><tbody>
+<tr><th scope="row">版本与安装</th><td>更新 <code>cmd/root.go</code>、README 和架构地图。PowerShell 与 Git Bash 均调用 v0.8.0。PATH 中的程序、仓库根目录副本和 <code>bin/agate.exe</code> 与 Windows 归档的 SHA-256 一致。</td></tr>
+<tr><th scope="row">旧会话</th><td>旧批准缺少授权摘要时，仍可读取文件。写入前须重述任务、读取新上下文、登记方案，再单独回复“执行”。原批准、已拒绝的确认和仅含旧步数的确认均不可重用于新方案。技术契约已同步。</td></tr>
+<tr><th scope="row">项目规约</th><td>仅同步 <code>AGENTS.md</code> 受管段。正文和摘要已与内置模板核对。全局规约保持原样，后续初始化仍会优先读取用户配置。</td></tr>
+<tr><th scope="row">Git Hook</th><td>在仓库根目录及子目录均能识别托管的 <code>pre-commit</code> 和 <code>pre-push</code>。前者校验暂存区，后者按提交校验。两份脚本均通过语法与托管摘要检查。</td></tr>
+<tr><th scope="row">本地配置</th><td>通过 <code>git check-ignore</code> 确认 <code>.agate/config.local.toml</code> 命中本仓库的私有忽略规则。Cursor 四条配置仅增加托管标记与摘要，命令和原有 <code>failClosed</code> 保持不变。</td></tr>
+<tr><th scope="row">备份</th><td>升级前的程序、配置、脚本和相关源码共 18 个文件已在本地备份，逐个复核 SHA-256。原 Hook 路径另行保存。</td></tr>
+</tbody></table>
+</section>
+<section id="events">
+<h2><span>03</span>Cursor 写入权限回放 · 2026-12-26</h2>
+<p>在临时 Git 仓库中，按实际配置调用已安装程序，向四个事件入口输入模拟载荷。下表记录写入请求的返回值。</p>
+<table><thead><tr><th scope="col">预期与实测</th><th scope="col">场景</th></tr></thead><tbody>
+<tr><th scope="row">拒绝</th><td>尚未读取上下文，或已登记方案但用户尚未确认。</td></tr>
+<tr><th scope="row">拒绝</th><td>用户已确认，但确认轮次的新上下文尚未读取。</td></tr>
+<tr><th scope="row">允许</th><td>已读取确认轮次的上下文，写入方案列出的 <code>demo.go</code>。</td></tr>
+<tr><th scope="row">拒绝</th><td>写入范围外的 <code>other.go</code>，或在旧轮次尝试修改 <code>demo.go</code>。</td></tr>
+</tbody></table>
+<p class="note">涉及 <code>beforeSubmitPrompt</code>、<code>postToolUse</code>、<code>afterAgentResponse</code> 和 <code>preToolUse</code>。本次验证覆盖命令和事件处理，未在真实客户端会话中确认配置加载。</p>
+</section>
+<section id="build">
+<h2><span>04</span>v0.8.0 重新打包 · <time datetime="2026-12-27">2026-12-27</time></h2>
+<div class="stats">
+<div><b>PASS</b><small>Windows 严格自检</small></div>
+<div><b>482</b><small>测试通过</small></div>
+<div><b>0</b><small>测试失败</small></div>
+<div><b>4</b><small>全量运行时跳过</small></div>
+</div>
+<p><strong>四份新程序均已通过文件校验。</strong> Windows 归档、仓库根目录的 <code>agate.exe</code>、<code>bin/agate.exe</code> 和本机已安装的程序逐字节一致，均返回 <code>agate version 0.8.0</code>。本次更新了仓库内的两份副本，未改动本机安装和个人全局规约。</p>
+<h3>本次构建包含的变更</h3>
+<p>使用 <code>scripts/archive.ps1</code>、Go 1.27.1 与 <code>vendor</code> 依赖重新构建，设置 <code>CGO_ENABLED=0</code>。逐个核对程序格式、操作系统、处理器架构和内嵌资源。四份程序均包含当前的 7 份资源，其中 <code>SKILL.md</code>、<code>agents.tpl</code>、<code>context.tpl</code>、<code>task.tpl</code>、<code>memory.tpl</code>、<code>review.html.tpl</code> 已更新，<code>ignore.tpl</code> 保持不变。</p>
+<p>在两个隔离仓库中分别使用内置规约和本机个人全局规约运行 <code>init</code>。两次均核对了 5 份项目骨架文件，<code>AGENTS.md</code> 受管段的正文和摘要一致。两次 <code>export</code> 生成的 HTML 报告均采用第 2 版证据格式。</p>
+<h3>Windows 全量验证</h3>
+<p>用新归档中的 <code>windows/agate.exe</code> 执行 <code>verify --strict --report</code>，静态检查、动态检查和差异采集均通过。另行执行 <code>go test -mod=vendor -count=1 -json ./...</code> 统计上方结果，计入子测试，不计包级结果。13 个包通过，另有 2 个包没有测试文件。</p>
+<p>普通用户进程无权创建符号链接，跳过 3 项。当前 Git Bash 可用，跳过 1 项 Bash 不可用时的回退测试。此前这 4 项均已在对应条件下单独通过，详见<a href="#tests">原验收记录</a>和<a href="#symlink-retest">符号链接补测</a>。专项结果未计入本轮通过数。</p>
+<h3 id="current-sha256">当前归档 · bin/v0.8.0/</h3>
+<p>本次构建基于 <code>main @ 13f43a4b255d701e384eec5ba72f8e256d847ee9</code>，包含未提交的工作区修改，尚未对外发布。仅检出该提交无法复现本次构建。</p>
+<aside><strong>区分两次构建请核对 SHA-256。</strong> 两批归档的 <code>BUILD-INFO</code> 完全相同，均标记为 <code>source=dirty-worktree</code>，但四份程序的摘要全部变化。以下数值已与新生成的 <code>SHA256SUMS</code> 逐项比对。</aside>
+<div class="archives">
+<article><strong>Windows · x86-64</strong><code>windows/agate.exe</code><code class="hash">2728dfe03fa0cf7d11839630bb4939a6cb2739a6b407f6dda9b72343a49f8275</code></article>
+<article><strong>Linux · x86-64</strong><code>linux/agate</code><code class="hash">e447e68be3996948dbdfb53cc4bfa3b182d04deff9244b20fd54c6f28d922e47</code></article>
+<article><strong>macOS · x86-64</strong><code>darwin/agate_amd64</code><code class="hash">6e628a89c9ba1f25d17717ea9397552c95f81f6995ed6986a4074464f544f046</code></article>
+<article><strong>macOS · ARM64</strong><code>darwin/agate_arm64</code><code class="hash">92114c63a34c2b752f61273be0249f9a8da001ebf5df1034de8fd5136faf7447</code></article>
+</div>
+<details>
+<summary>对照 2026-12-26 原归档的 SHA-256（仅供追溯）</summary>
+<p class="note">重打包前已备份并校验 4 份原程序、2 份清单、2 份仓库内副本和原验收报告，共 9 个文件。以下数值仅对应原归档。</p>
+<div class="archives">
+<article><strong>Windows · x86-64</strong><code>windows/agate.exe</code><code class="hash">be9adcfe80943df3ae2ce6a2801d857cacb6b59a7e5f8e683d70f8a61a772bf4</code></article>
+<article><strong>Linux · x86-64</strong><code>linux/agate</code><code class="hash">f90ea2751d8b02f09f9b363b03ef22ab06528a7ec86ccd4352f04dc11a8cc53a</code></article>
+<article><strong>macOS · x86-64</strong><code>darwin/agate_amd64</code><code class="hash">f55439c5a2f3bfb95815890f20ea703e1844d10e312a5fd9b736aa9a7765cba3</code></article>
+<article><strong>macOS · ARM64</strong><code>darwin/agate_arm64</code><code class="hash">cc067547e59c2ac11d05fe2ab3f076afd84b313f93bba5b2f398d3adbffe47e5</code></article>
+</div>
+</details>
+<details>
+<summary>查看 2026-12-27 的自检记录、测试计数与清单摘要</summary>
+<p class="note">严格自检报告保留检查结论。独立全量测试的 JSON 记录保留执行参数、环境、Windows 程序摘要及各项测试结果。</p>
+<code class="hash">review-20261227-131325.413601400.html</code>
+<code class="hash">SHA-256　aa40686627d9aadb9eacf7ac2e3bd7054775a2c00d81261011727f944f069307</code>
+<code class="hash">go-test-v0.8.0-repack-20261227-131509.json</code>
+<code class="hash">SHA-256　696760e98cff987a241e4f96ed02aa5da48b3aab8ef7964a03c19d320b4f5c1c</code>
+<code class="hash">SHA256SUMS</code>
+<code class="hash">SHA-256　bb586f7c5b4ad5255b5344b7c2fd5260e86dff731ac1f52ce65c658fe9b34716</code>
+<code class="hash">BUILD-INFO</code>
+<code class="hash">SHA-256　7c17c60875b4aab9cc4cf7eaa1a47565888967a0bf507a2588a305d93cae78bb</code>
+</details>
+<h3>发布流程的离线检查 · 2026-12-26</h3>
+<p>以临时副本和模拟记录器验证 PowerShell 与 Bash 的版本递增及归档顺序。模拟标签与归档提交一致时校验通过，指向其他提交时停止。未运行真实提交、打标签、推送或上传步骤。</p>
+</section>
+<section id="symlink-retest">
+<h2><span>05</span>符号链接专项补测 · <time datetime="2026-12-27">2026-12-27</time></h2>
+<p><strong class="result">Windows 与 Linux 均通过。</strong> 两个平台各运行三轮，每轮 3 项通过、0 项失败、0 项跳过。下表列出每项测试的通过轮次与运行轮次。</p>
+<table>
+<thead><tr><th scope="col">测试场景与实测行为</th><th scope="col">Windows</th><th scope="col">Linux</th></tr></thead>
+<tbody>
+<tr><th scope="row">规约写入保护<small>当 <code>AGENTS.md</code> 链接到项目外的文件时，分发计划报告冲突，写入被拒绝，外部文件内容保持不变。</small></th><td class="result">3 / 3</td><td class="result">3 / 3</td></tr>
+<tr><th scope="row">主目录保护<small>当初始化路径通过符号链接指向用户主目录时，自动建仓检查返回阻止原因。</small></th><td class="result">3 / 3</td><td class="result">3 / 3</td></tr>
+<tr><th scope="row">接力快照<small>保持链接路径不变，只修改项目外目标文件的内容，工作区快照摘要随之改变。</small></th><td class="result">3 / 3</td><td class="result">3 / 3</td></tr>
+</tbody>
+</table>
+<h3 id="windows-retest">Windows 原生补测</h3>
+<p>在 Windows amd64（10.0.26300.0，Git 2.56.1.windows.2）上以普通用户权限编译。经一次 UAC 授权后，三份测试程序在临时管理员权限下分别运行三轮。每次使用独立的用户目录、临时目录与 Git 配置。9 次执行的退出码均为 0。</p>
+<h3>Linux 隔离补测</h3>
+<p>每轮独立冷启动 QEMU 11.2.0 虚拟机，运行 Linux 6.12.123-0-virt（x86_64）和 Git 2.49.1。普通用户先验证文件和目录符号链接，再执行测试。临时目录使用 <code>tmpfs</code>，虚拟机未接入网络或挂载主机目录。</p>
+<p class="note">两次补测均使用基线 <code>13f43a4</code> 上含未提交修改的工作区，以 Go 1.27.1、<code>CGO_ENABLED=0</code> 和 <code>vendor</code> 依赖编译。两平台的三个测试源文件 SHA-256 逐一匹配。</p>
+<details>
+<summary>核对测试名称、各轮耗时和原始日志</summary>
+<p class="note">耗时按第 1、2、3 轮排列，单位为秒。接力快照按 <code>SymlinkTargetContent</code> 子测试判定。两个平台的每轮日志均有该子测试独立的 <code>PASS</code> 记录，父测试不重复计数。</p>
+<ul>
+<li><strong>规约写入保护</strong><code>TestPlanRejectsSymlinkTargets</code><span>Windows　0.04 / 0.04 / 0.04</span><span>Linux　0.04 / 0.04 / 0.04</span></li>
+<li><strong>主目录保护</strong><code>TestGitInitI01RejectsSymlinkToProtectedHome</code><span>Windows　0.04 / 0.04 / 0.04</span><span>Linux　0.02 / 0.02 / 0.02</span></li>
+<li><strong>接力快照</strong><code>TestR02DigestIncludesNodeModulesSymlinkTargetsAndStableGitIndex/SymlinkTargetContent</code><span>Windows　0.17 / 0.17 / 0.16</span><span>Linux　0.04 / 0.04 / 0.05</span></li>
+</ul>
+<p class="note">本机留存的两份日志包含测试源码和程序的 SHA-256、执行参数及三轮输出。</p>
+<code class="hash">symlinks-20261227-windows-amd64.log</code>
+<code class="hash">SHA-256　f9248781bd0eaa6988cc19ae09b4a0c21cca89f6a12b65f4026a182d5c5eb6c7</code>
+<code class="hash">symlinks-20261227-linux-amd64.log</code>
+<code class="hash">SHA-256　c0411624c65a05c9e200e4d7dbcb916fe309d56405474055c22d5981710b9976</code>
+</details>
+</section>
+<section id="limits">
+<h2><span>06</span>验收边界与原始记录</h2>
+<p><strong>Windows 结果适用于具有符号链接创建权限的进程。</strong> 临时管理员进程已退出，未开启开发人员模式或更改用户权限策略。普通权限下再次运行全量测试时，这三项仍可能跳过。</p>
+<p>符号链接补测只覆盖上述三项。此前通过的目录联接保护、硬链接写入保护与硬链接内容摘要测试单独计数。Linux 虚拟机运行的是专项测试程序。<a href="#build">12 月 27 日重建的 Linux 和 macOS 归档</a>仅完成交叉编译和文件校验，尚未在目标系统运行。</p>
+<h3>2026-12-26 严格自检记录</h3>
+<p class="note">以下文件保留了升级当日的验收结果。12 月 27 日的 Windows 与 Linux 补测日志分别留存，见<a href="#symlink-retest">符号链接专项补测</a>。</p>
+<code class="hash">review-20261226-214254.057140300.html</code>
+<code class="hash">SHA-256　1454df8f104e9fde8bf124f6c83b4ed04ec3bb7d440ea28f34fce6400b1e1168</code>
+</section>
+<footer>关联记录　<a href="HarnessGate-Code-Review-2026-12-18.html">2026 年 12 月 18 日项目审查报告</a> · 原审查结论按当时状态保留。</footer>
+</main>
+</body>
+</html>

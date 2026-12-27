@@ -1,25 +1,49 @@
-# Binaries for programs and plugins
+# Go 可执行文件与动态库
 *.exe
-*.exe~
 *.dll
 *.so
 *.dylib
 agate
-agate.exe
 
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool, specifically when used with LiteIDE
-*.out
-
-# Local build & GoReleaser artifacts
-bin/*
-!bin/.gitkeep
-bin/**/*
+# 本地归档与 GoReleaser 产物，保留 bin 目录占位文件
+/bin/*
+!/bin/.gitkeep
 dist/
 
-# OS / Editor files
+# 测试、覆盖率与性能分析产物
+*.test
+*.out
+*.prof
+*.coverprofile
+coverage.html
+coverage.txt
+coverage.xml
+coverage.json
+coverage.lcov
+
+# Agate 本机状态、配置锁、备份与临时写入
+.ai-memory/
+.agate/config.local.toml
+.agate/config*.toml.lock
+.agate/config*.toml.lock.stale.*
+*.agate.bak
+*.agate-backup
+.tmp-atomic-*
+
+# 本地环境与日志，保留可共享的配置示例
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.log
+logs/
+
+# 系统与编辑器生成的文件
 .DS_Store
 Thumbs.db
+desktop.ini
+*.tmp
+*.swp
+*~
 .codex/

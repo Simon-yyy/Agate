@@ -5,13 +5,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"agate/internal/templates"
@@ -30,6 +33,9 @@ var (
 )
 
 func preparePendingReportPath(root string) (string, string, error) {
+	if err := harness.CheckProjectPath(root, ".ai-memory/reviews"); err != nil {
+		return "", "", err
+	}
 	reviewsDir := filepath.Join(root, ".ai-memory", "reviews")
 	if err := os.MkdirAll(reviewsDir, 0755); err != nil {
 		return "", "", fmt.Errorf("创建审查报告目录失败 [%s]: %w", reviewsDir, err)
@@ -50,6 +56,8 @@ type RelayBaseline struct {
 	LockGeneration uint64
 	LockOwner      string
 	LockSession    string
+	binding        evidenceBinding
+	ReceiptDigest  string
 }
 
 // HandoverOptions 交接参数选项
@@ -67,6 +75,8 @@ type HandoverOptions struct {
 	TestSkipped     bool
 	TestOutput      string
 	PreVerifyDigest string
+	ToolVersion     string
+	PolicyDigest    string
 	Baseline        *RelayBaseline
 }
 
@@ -98,6 +108,8 @@ type relaySnapshot struct {
 	LockGeneration uint64
 	LockOwner      string
 	LockSession    string
+	binding        evidenceBinding
+	ReceiptDigest  string
 }
 
 type fileBackup struct {
@@ -575,6 +587,27 @@ func claimTaskLocked(root, agent, role string, force bool, targetStatus TaskStat
 		return nil, nil, err
 	}
 	effectiveRole := role
+	if !force && (manifest.Status == StatusInProgress || manifest.Status == StatusClaimed) {
+		// 续租不能改变角色或将施工中的任务退回 CLAIMED。角色变更须交接或显式强制改派。
+		targetStatus = manifest.Status
+		bound := strings.ToLower(strings.TrimSpace(manifest.CurrentRole))
+		lease, err := ReadLock(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		if lease != nil && lease.Role != "" && lease.Role != "none" && lease.Role != "any" {
+			if bound != "" && bound != "none" && bound != "any" && lease.Role != bound {
+				return nil, nil, fmt.Errorf("租约角色与看板不一致，请核对任务后再认领")
+			}
+			bound = lease.Role
+		}
+		if bound != "" && bound != "none" && bound != "any" {
+			if role != "" && role != bound {
+				return nil, nil, fmt.Errorf("角色 [%s] 续租时不能改为 [%s]，请先交接或使用 --force 改派", bound, role)
+			}
+			effectiveRole = bound
+		}
+	}
 	if !force && (manifest.Status == StatusHandoverReady || manifest.Status == StatusBlocked) {
 		resolvedRole, hErr := validateHandoffTarget(manifest, agent, role)
 		if hErr != nil {
@@ -589,6 +622,9 @@ func claimTaskLocked(root, agent, role string, force bool, targetStatus TaskStat
 		return nil, nil, wrapRollbackError(err, backups)
 	}
 
+	if force {
+		appendHandoverTimeline(manifest, manifest.CurrentAgent, agent, "", fmt.Sprintf("--force 强制认领，原角色 %s，新角色 %s", manifest.CurrentRole, lock.Role))
+	}
 	manifest.Status = targetStatus
 	manifest.CurrentAgent = agent
 	if effectiveRole != "" {
@@ -624,29 +660,76 @@ func parseEvidenceMetaFromHTML(htmlContent string) map[string]string {
 	if endIdx < 0 {
 		return meta
 	}
-	raw := rest[:endIdx]
+	if strings.Contains(rest[endIdx:], marker) {
+		return nil
+	}
+	raw := html.UnescapeString(rest[:endIdx])
 	for _, part := range strings.Split(raw, ";") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
-			continue
+			return nil
 		}
 		k := strings.TrimSpace(kv[0])
-		v := strings.TrimSpace(kv[1])
-		if k != "" {
-			meta[k] = v
+		if _, duplicate := meta[k]; k == "" || duplicate {
+			return nil
 		}
+		v, err := url.QueryUnescape(kv[1])
+		if err != nil {
+			return nil
+		}
+		meta[k] = v
 	}
 	return meta
 }
 
-func verifyOpsReusableReceipt(root string, manifest *TaskManifest) error {
+// CLI 使用发行版本号。直接调用库且未传版本时，按当前可执行文件的摘要区分开发构建。
+var localVersion = sync.OnceValues(func() (string, error) {
+	name, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	digest, err := fileSHA256(name)
+	if err != nil {
+		return "", err
+	}
+	return "local-" + digest, nil
+})
+
+type evidenceBinding struct {
+	policyDigest string
+	toolVersion  string
+}
+
+func currentBinding(root string, opts HandoverOptions) (evidenceBinding, error) {
+	cfg, _, err := config.LoadWithGlobal(root)
+	if err != nil {
+		return evidenceBinding{}, err
+	}
+	b := evidenceBinding{policyDigest: reporter.PolicyDigest(cfg), toolVersion: strings.TrimSpace(opts.ToolVersion)}
+	if opts.PolicyDigest != "" && b.policyDigest != opts.PolicyDigest {
+		return evidenceBinding{}, fmt.Errorf("验证策略在自检期间发生变化，请重新验证")
+	}
+	if b.toolVersion == "" {
+		b.toolVersion, err = localVersion()
+		if err != nil {
+			return evidenceBinding{}, fmt.Errorf("无法确定工具版本: %w", err)
+		}
+	}
+	return b, nil
+}
+
+func (binding evidenceBinding) verifyOpsReusableReceipt(root string, manifest *TaskManifest) error {
 	if manifest == nil || manifest.ReceiptHTML == "" || manifest.ReceiptHTML == "none" {
 		return fmt.Errorf("运维角色 [ops] 在跳过验证时缺少前序审查物证，禁止交付")
 	}
 	if strings.TrimSpace(manifest.ReceiptDigest) == "" {
 		return fmt.Errorf("运维角色 [ops] 在跳过验证时前序审查物证缺少 receipt_digest 校验摘要，禁止复用")
 	}
-	receiptFull := filepath.Join(root, filepath.FromSlash(manifest.ReceiptHTML))
+	receiptRel := filepath.FromSlash(manifest.ReceiptHTML)
+	if !filepath.IsLocal(receiptRel) || harness.CheckProjectPath(root, receiptRel) != nil {
+		return fmt.Errorf("运维角色 [ops] 前序物证路径无效，禁止复用")
+	}
+	receiptFull := filepath.Join(root, receiptRel)
 	htmlBytes, readErr := os.ReadFile(receiptFull)
 	if readErr != nil {
 		return fmt.Errorf("运维角色 [ops] 前序审查物证缺失或不可读 [%s]: %w", manifest.ReceiptHTML, readErr)
@@ -659,9 +742,9 @@ func verifyOpsReusableReceipt(root string, manifest *TaskManifest) error {
 
 	ev := parseEvidenceMetaFromHTML(string(htmlBytes))
 	if len(ev) == 0 {
-		return fmt.Errorf("运维角色 [ops] 前序审查物证缺少结构化元数据签名，禁止复用")
+		return fmt.Errorf("运维角色 [ops] 前序审查物证缺少有效的结构化元数据，禁止复用")
 	}
-	if manifest.TaskId != "" && ev["task"] != manifest.TaskId {
+	if manifest.TaskId == "" || ev["task"] != manifest.TaskId {
 		return fmt.Errorf("运维角色 [ops] 前序物证绑定任务 ID (%s) 与当前任务 (%s) 不一致", ev["task"], manifest.TaskId)
 	}
 	evRole := strings.ToLower(strings.TrimSpace(ev["role"]))
@@ -674,7 +757,13 @@ func verifyOpsReusableReceipt(root string, manifest *TaskManifest) error {
 	if ev["dynamic"] != reporter.CheckPassed {
 		return fmt.Errorf("运维角色 [ops] 前序物证动态测试未实际通过 (dynamic=%q)，禁止跳过复验", ev["dynamic"])
 	}
-	if ev["verify_mode"] == "skipped" || ev["verify_mode"] == "static_only" {
+	if ev["schema_version"] != reporter.EvidenceSchemaVersion || ev["overall_status"] != "PASS" || ev["diff_status"] != reporter.CheckPassed {
+		return fmt.Errorf("运维角色 [ops] 前序物证版本过旧、综合状态非 PASS 或 Diff 不完整，须重新验证")
+	}
+	if ev["policy_digest"] != binding.policyDigest || ev["tool_version"] != binding.toolVersion {
+		return fmt.Errorf("运维角色 [ops] 前序物证验证策略或工具版本不匹配，须重新验证")
+	}
+	if ev["verify_mode"] != "reverified" || manifest.VerifyMode != "reverified" {
 		return fmt.Errorf("运维角色 [ops] 前序物证验证模式为 %q，未包含完整动态测试通过物证，禁止复用", ev["verify_mode"])
 	}
 
@@ -723,8 +812,12 @@ func preflightRelayCheck(action string, opts HandoverOptions) (relaySnapshot, *T
 		return relaySnapshot{}, nil, err
 	}
 
-	if action == "done" && effectiveRole == RoleOps && opts.SkipVerify {
-		if err := verifyOpsReusableReceipt(root, manifest); err != nil {
+	binding, err := currentBinding(root, opts)
+	if err != nil {
+		return relaySnapshot{}, nil, err
+	}
+	if effectiveRole == RoleOps && opts.SkipVerify {
+		if err := binding.verifyOpsReusableReceipt(root, manifest); err != nil {
 			return relaySnapshot{}, nil, err
 		}
 	}
@@ -739,6 +832,8 @@ func preflightRelayCheck(action string, opts HandoverOptions) (relaySnapshot, *T
 		LockGeneration: lock.Generation,
 		LockOwner:      lock.OwnerAgent,
 		LockSession:    lock.SessionId,
+		binding:        binding,
+		ReceiptDigest:  manifest.ReceiptDigest,
 	}
 	return snap, manifest, nil
 }
@@ -753,6 +848,8 @@ func snapshotToBaseline(snap relaySnapshot) *RelayBaseline {
 		LockGeneration: snap.LockGeneration,
 		LockOwner:      snap.LockOwner,
 		LockSession:    snap.LockSession,
+		binding:        snap.binding,
+		ReceiptDigest:  snap.ReceiptDigest,
 	}
 }
 
@@ -760,7 +857,10 @@ func assertSnapshotMatchesBaseline(snap relaySnapshot, baseline *RelayBaseline) 
 	if baseline == nil {
 		return nil
 	}
-	if snap.TaskId != baseline.TaskID || snap.Status != baseline.Status || snap.Revision != baseline.Revision {
+	if snap.binding != baseline.binding {
+		return fmt.Errorf("验证策略或工具版本已变化，请重新验证")
+	}
+	if snap.ReceiptDigest != baseline.ReceiptDigest || snap.EffectiveRole != baseline.EffectiveRole || snap.TaskId != baseline.TaskID || snap.Status != baseline.Status || snap.Revision != baseline.Revision {
 		return fmt.Errorf("并发冲突：任务看板在自检期间已被其他会话更新，取消本次操作")
 	}
 	if snap.LockGeneration != baseline.LockGeneration || snap.LockOwner != baseline.LockOwner || snap.LockSession != baseline.LockSession {
@@ -804,6 +904,48 @@ func resolveRelayDynamicStatus(opts HandoverOptions) (executed bool, status, rea
 		return true, reporter.CheckPassed, ""
 	}
 	return false, reporter.CheckSkipped, opts.TestOutput
+}
+
+// 只有通过前置物证校验的 ops 才能标记为复用，提交时再次核对同一份物证。
+func relayVerifyMode(snap relaySnapshot, opts HandoverOptions, executed bool) string {
+	switch {
+	case opts.SkipVerify && snap.EffectiveRole == RoleOps:
+		return "reused"
+	case opts.SkipVerify:
+		return "skipped"
+	case !executed:
+		return "static_only"
+	default:
+		return "reverified"
+	}
+}
+
+func (snap relaySnapshot) recheckReceipt(opts HandoverOptions, latest *TaskManifest, report *reporter.ReportData, path string) error {
+	current, err := currentBinding(snap.RootDir, opts)
+	if err != nil {
+		return err
+	}
+	if current != snap.binding || current.policyDigest != report.PolicyDigest || current.toolVersion != report.ToolVersion {
+		return fmt.Errorf("验证策略或工具版本在报告生成期间变化，取消状态流转")
+	}
+	if snap.ReceiptDigest != latest.ReceiptDigest {
+		return fmt.Errorf("前序物证在验证期间被替换，取消状态流转")
+	}
+	if opts.SkipVerify && snap.EffectiveRole == RoleOps {
+		if err := current.verifyOpsReusableReceipt(snap.RootDir, latest); err != nil {
+			return err
+		}
+		if latest.SnapshotDigest != report.SnapshotDigest {
+			return fmt.Errorf("复用的前序物证与本次快照不一致")
+		}
+	}
+	if err := harness.CheckProjectPath(snap.RootDir, path); err != nil {
+		return err
+	}
+	if digest, err := fileSHA256(path); err != nil || digest != report.HTMLDigest {
+		return fmt.Errorf("暂存审查物证已变化或不可读，取消状态流转")
+	}
+	return nil
 }
 
 // HandoverTask 执行安全自检、编译物证、并在同一事务锁边界下流转至 HANDOVER_READY 并释放锁
@@ -853,7 +995,7 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 		staticStatus = reporter.CheckPassed
 		staticReason = ""
 		if !opts.TestPassed {
-			msg := opts.TestOutput
+			msg := guard.MaskSensitiveText(opts.TestOutput)
 			if msg == "" {
 				msg = "(动态测试未通过，无标准输出)"
 			}
@@ -870,12 +1012,7 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 		return nil, "", fmt.Errorf("自检验证期间工作区文件发生变化，验证物证已失效，请重新执行交接")
 	}
 
-	verifyMode := "reverified"
-	if opts.SkipVerify {
-		verifyMode = "skipped"
-	} else if !testExecuted {
-		verifyMode = "static_only"
-	}
+	verifyMode := relayVerifyMode(snap, opts, testExecuted)
 
 	effectiveRole := snap.EffectiveRole
 	if effectiveRole == "" {
@@ -908,6 +1045,8 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 		RelayRole:      effectiveRole,
 		SnapshotDigest: postDigest,
 		VerifyMode:     verifyMode,
+		ToolVersion:    snap.binding.toolVersion,
+		PolicyDigest:   snap.binding.policyDigest,
 	})
 	if rErr != nil {
 		return nil, "", fmt.Errorf("编译交接物证报告失败: %w", rErr)
@@ -921,6 +1060,10 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 			}
 		}
 	}()
+	if reportData.Status == "FAIL" {
+		return nil, "", fmt.Errorf("交接审查报告为 FAIL，禁止流转: %s %s", reportData.DiffError, reportData.ContextError)
+	}
+	verifyMode = reportData.VerifyMode
 
 	// 3. 在事务锁下复核快照与租约代次并原子提交看板、角色卡和释放锁
 	releaseGuard, gErr := acquireLockTransitionGuard(root)
@@ -955,10 +1098,8 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 	if _, err := validateLockAndRole(latestManifest, latestLock, currentAgent, opts.CurrentRole, opts.Force); err != nil {
 		return nil, "", err
 	}
-	if effectiveRole == RoleOps && opts.SkipVerify {
-		if err := verifyOpsReusableReceipt(root, latestManifest); err != nil {
-			return nil, "", err
-		}
+	if err := snap.recheckReceipt(opts, latestManifest, reportData, outPath); err != nil {
+		return nil, "", err
 	}
 	if !opts.SkipVerify && ComputeWorkspaceDigest(root) != postDigest {
 		return nil, "", fmt.Errorf("提交前检测到工作区文件再次变化，交接物证与工作区不一致，已中止提交")
@@ -993,7 +1134,7 @@ func HandoverTask(opts HandoverOptions) (retManifest *TaskManifest, retPath stri
 	latestManifest.ReceiptDigest = reportData.HTMLDigest
 	latestManifest.VerifyMode = verifyMode
 	latestManifest.SnapshotDigest = postDigest
-	if !opts.SkipVerify && testExecuted && testPassed {
+	if verifyMode == "reverified" {
 		latestManifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
 	}
 	latestManifest.Revision++
@@ -1072,7 +1213,7 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 		staticStatus = reporter.CheckPassed
 		staticReason = ""
 		if !opts.TestPassed {
-			msg := opts.TestOutput
+			msg := guard.MaskSensitiveText(opts.TestOutput)
 			if msg == "" {
 				msg = "(动态测试未通过，无标准输出)"
 			}
@@ -1089,15 +1230,7 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 		return nil, "", fmt.Errorf("自检验证期间工作区文件发生变化，终态验证物证已失效，请重新执行归档")
 	}
 
-	verifyMode := "reverified"
-	if opts.SkipVerify {
-		verifyMode = "reused"
-		if manifest.ReceiptHTML == "" || manifest.ReceiptHTML == "none" {
-			verifyMode = "skipped"
-		}
-	} else if !testExecuted {
-		verifyMode = "static_only"
-	}
+	verifyMode := relayVerifyMode(snap, opts, testExecuted)
 
 	// 2. 锁外编译暂存 HTML 终态审查报告（仅当事务锁提交成功后再原子发布为正式 review-*.html）
 	pendingPath, finalPath, pErr := preparePendingReportPath(root)
@@ -1122,6 +1255,8 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 		RelayRole:      effectiveRole,
 		SnapshotDigest: postDigest,
 		VerifyMode:     verifyMode,
+		ToolVersion:    snap.binding.toolVersion,
+		PolicyDigest:   snap.binding.policyDigest,
 	})
 	if rErr != nil {
 		return nil, "", fmt.Errorf("编译交付物证报告失败: %w", rErr)
@@ -1136,6 +1271,10 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 		}
 	}()
 
+	if reportData.Status == "FAIL" {
+		return nil, "", fmt.Errorf("终态审查报告为 FAIL，禁止归档: %s %s", reportData.DiffError, reportData.ContextError)
+	}
+	verifyMode = reportData.VerifyMode
 	if effectiveRole == RoleOps && !opts.SkipVerify {
 		if _, statErr := os.Stat(outPath); statErr != nil {
 			return nil, "", fmt.Errorf("运维角色 [ops] 交付失败: 缺少有效审查物证文件 [%s]", outPath)
@@ -1178,10 +1317,8 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 	if _, err := validateLockAndRole(latestManifest, latestLock, currentAgent, opts.CurrentRole, opts.Force); err != nil {
 		return nil, "", err
 	}
-	if effectiveRole == RoleOps && opts.SkipVerify {
-		if err := verifyOpsReusableReceipt(root, latestManifest); err != nil {
-			return nil, "", err
-		}
+	if err := snap.recheckReceipt(opts, latestManifest, reportData, outPath); err != nil {
+		return nil, "", err
 	}
 	if !opts.SkipVerify && ComputeWorkspaceDigest(root) != postDigest {
 		return nil, "", fmt.Errorf("提交前检测到工作区文件发生变化，终态物证与工作区不一致，已中止提交")
@@ -1208,14 +1345,18 @@ func DoneTask(opts HandoverOptions) (retManifest *TaskManifest, retPath string, 
 	latestManifest.ReceiptDigest = reportData.HTMLDigest
 	latestManifest.VerifyMode = verifyMode
 	latestManifest.SnapshotDigest = postDigest
-	if !opts.SkipVerify && testExecuted && testPassed {
+	if verifyMode == "reverified" {
 		latestManifest.LastVerifiedAt = time.Now().Format("2006-01-02 15:04:05")
 	}
 	latestManifest.Revision++
 
 	note := strings.TrimSpace(opts.Note)
 	if note == "" {
-		if opts.SkipVerify {
+		if verifyMode == "reused" {
+			note = "任务已归档，已核验并复用测试角色物证"
+		} else if verifyMode == "partial" {
+			note = "任务已归档，缺少完整 Git 差异物证"
+		} else if opts.SkipVerify {
 			note = "任务已归档（注意：本次使用 --skip-verify 跳过验证）"
 		} else if !testExecuted {
 			note = "任务已归档（仅通过静态合规检查，未执行动态测试）"

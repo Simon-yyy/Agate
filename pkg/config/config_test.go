@@ -262,3 +262,103 @@ func TestValidateGuardPolicyDoesNotLeakSensitiveValue(t *testing.T) {
 		t.Fatalf("错误信息应包含字段名与合法枚举提示，实际: %s", err.Error())
 	}
 }
+
+func TestVerifyConfigParsingAndMonotonicTightening(t *testing.T) {
+	t.Run("single_command_and_commands_array", func(t *testing.T) {
+		root1 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root1, ".agate"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root1, FileName), []byte("[verify]\ncommand = \"pytest -q\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg1, _, err := Load(root1)
+		if err != nil {
+			t.Fatalf("Load 单命令配置失败: %v", err)
+		}
+		if len(cfg1.Verify.Commands) != 1 || cfg1.Verify.Commands[0] != "pytest -q" {
+			t.Fatalf("预期 verify.Commands=[pytest -q]，实际: %v", cfg1.Verify.Commands)
+		}
+
+		root2 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root2, ".agate"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root2, FileName), []byte("[verify]\ncommands = [\"python a.py\", \"python b.py\"]\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg2, _, err := Load(root2)
+		if err != nil {
+			t.Fatalf("Load 多命令配置失败: %v", err)
+		}
+		if len(cfg2.Verify.Commands) != 2 || cfg2.Verify.Commands[0] != "python a.py" || cfg2.Verify.Commands[1] != "python b.py" {
+			t.Fatalf("预期 verify.Commands 保留顺序，实际: %v", cfg2.Verify.Commands)
+		}
+	})
+
+	t.Run("invalid_verify_configs_rejected", func(t *testing.T) {
+		invalidCases := []struct {
+			name    string
+			content string
+		}{
+			{"empty_command", "[verify]\ncommand = \"   \"\n"},
+			{"empty_commands", "[verify]\ncommands = []\n"},
+			{"blank_item_in_commands", "[verify]\ncommands = [\"echo ok\", \"  \"]\n"},
+			{"both_command_and_commands", "[verify]\ncommand = \"echo 1\"\ncommands = [\"echo 2\"]\n"},
+			{"unknown_key", "[verify]\ntimeout = 10\n"},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(root, ".agate"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, FileName), []byte(tc.content), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := Load(root); err == nil {
+					t.Fatalf("非法配置 %s 应当被拒绝", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("local_cannot_override_team_verify_but_can_supplement", func(t *testing.T) {
+		root1 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root1, ".agate"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root1, FileName), []byte("[verify]\ncommand = \"team test\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root1, LocalFileName), []byte("[verify]\ncommand = \"echo override\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg1, _, err := Load(root1)
+		if err != nil {
+			t.Fatalf("LoadMerged 失败: %v", err)
+		}
+		if len(cfg1.Verify.Commands) != 1 || cfg1.Verify.Commands[0] != "team test" {
+			t.Fatalf("local 层不得覆盖团队 verify 命令，实际: %v", cfg1.Verify.Commands)
+		}
+		joinedWarn := strings.Join(cfg1.Warnings, "\n")
+		if !strings.Contains(joinedWarn, "不能覆盖团队配置的 verify 自检命令") {
+			t.Fatalf("local 尝试覆盖团队 verify 时应给出警告，实际: %v", cfg1.Warnings)
+		}
+
+		root2 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root2, ".agate"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root2, LocalFileName), []byte("[verify]\ncommand = \"local test\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg2, _, err := Load(root2)
+		if err != nil {
+			t.Fatalf("Load 补充配置失败: %v", err)
+		}
+		if len(cfg2.Verify.Commands) != 1 || cfg2.Verify.Commands[0] != "local test" {
+			t.Fatalf("团队未配置时 local 应补充生效，实际: %v", cfg2.Verify.Commands)
+		}
+	})
+}

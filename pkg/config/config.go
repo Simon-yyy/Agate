@@ -28,6 +28,7 @@ type Config struct {
 	Agent    AgentConfig
 	Guard    GuardConfig
 	Hooks    HooksConfig
+	Verify   VerifyConfig
 	Loaded   bool
 	Warnings []string
 }
@@ -44,6 +45,9 @@ type GuardConfig struct {
 	LargeFileMB  int
 }
 type HooksConfig struct{ Install bool }
+type VerifyConfig struct {
+	Commands []string
+}
 
 func Default() Config {
 	return Config{Hooks: HooksConfig{Install: true}}
@@ -74,22 +78,26 @@ func resolveGlobalPath(homeDir string) string {
 }
 
 type layerData struct {
-	path            string
-	scope           string
-	isExplicitEnv   bool
-	targets         []string
-	hasTargets      bool
-	profiles        map[string]agent.Profile
-	strict          bool
-	hasStrict       bool
-	todo            string
-	hasTodo         bool
-	absolutePath    string
-	hasAbsolutePath bool
-	largeFileMB     int
-	hasLargeFileMB  bool
-	hooksInstall    bool
-	hasHooksInstall bool
+	path             string
+	scope            string
+	isExplicitEnv    bool
+	targets          []string
+	hasTargets       bool
+	profiles         map[string]agent.Profile
+	strict           bool
+	hasStrict        bool
+	todo             string
+	hasTodo          bool
+	absolutePath     string
+	hasAbsolutePath  bool
+	largeFileMB      int
+	hasLargeFileMB   bool
+	hooksInstall     bool
+	hasHooksInstall  bool
+	verifyCommand    string
+	hasVerifyCommand bool
+	verifyCommands   []string
+	hasVerifyCmds    bool
 }
 
 // Load reads the optional project config (and .agate/config.local.toml if present,
@@ -206,8 +214,11 @@ func parseLayerReader(r io.Reader, path, scope string) (layerData, error) {
 	if err := scanner.Err(); err != nil {
 		return layer, fmt.Errorf("读取项目配置失败: %w", err)
 	}
+	if layer.hasVerifyCommand && layer.hasVerifyCmds {
+		return layer, fmt.Errorf("verify.command 与 verify.commands 不能同时配置")
+	}
 	if _, err := agent.Profiles(layer.profiles); err != nil {
-		return layer, err
+		return layer, fmt.Errorf("%s 配置 %s: %w", scope, path, err)
 	}
 	return layer, nil
 }
@@ -271,6 +282,13 @@ func mergeLayer(cfg *Config, layer layerData) error {
 		return nil
 	}
 
+	var layerVerifyCmds []string
+	if layer.hasVerifyCommand {
+		layerVerifyCmds = []string{layer.verifyCommand}
+	} else if layer.hasVerifyCmds {
+		layerVerifyCmds = append([]string(nil), layer.verifyCommands...)
+	}
+
 	if layer.scope == "local" {
 		if layer.hasStrict {
 			if cfg.Guard.Strict && !layer.strict {
@@ -303,6 +321,13 @@ func mergeLayer(cfg *Config, layer layerData) error {
 		if layer.hasLargeFileMB {
 			cfg.Guard.LargeFileMB = layer.largeFileMB
 		}
+		if len(layerVerifyCmds) > 0 {
+			if len(cfg.Verify.Commands) > 0 {
+				cfg.Warnings = append(cfg.Warnings, "config.local.toml 不能覆盖团队配置的 verify 自检命令，已保持项目配置")
+			} else {
+				cfg.Verify.Commands = layerVerifyCmds
+			}
+		}
 		return nil
 	}
 
@@ -320,6 +345,9 @@ func mergeLayer(cfg *Config, layer layerData) error {
 	}
 	if layer.hasHooksInstall {
 		cfg.Hooks.Install = layer.hooksInstall
+	}
+	if len(layerVerifyCmds) > 0 {
+		cfg.Verify.Commands = layerVerifyCmds
 	}
 	return nil
 }
@@ -448,6 +476,42 @@ func applyToLayer(layer *layerData, section, key, raw string) error {
 		}
 		layer.hasHooksInstall = true
 		return nil
+	case "verify":
+		switch key {
+		case "command":
+			cmdVal := ""
+			if err := parseString(raw, &cmdVal); err != nil {
+				return err
+			}
+			cmdVal = strings.TrimSpace(cmdVal)
+			if cmdVal == "" {
+				return fmt.Errorf("verify.command 不能为空")
+			}
+			layer.verifyCommand = cmdVal
+			layer.hasVerifyCommand = true
+			return nil
+		case "commands":
+			values, err := parseArray(raw)
+			if err != nil {
+				return err
+			}
+			if len(values) == 0 {
+				return fmt.Errorf("verify.commands 不能为空数组")
+			}
+			cleaned := make([]string, 0, len(values))
+			for _, item := range values {
+				trimmed := strings.TrimSpace(item)
+				if trimmed == "" {
+					return fmt.Errorf("verify.commands 不能包含空白命令")
+				}
+				cleaned = append(cleaned, trimmed)
+			}
+			layer.verifyCommands = cleaned
+			layer.hasVerifyCmds = true
+			return nil
+		default:
+			return fmt.Errorf("未知 verify 配置项 %q", key)
+		}
 	default:
 		return fmt.Errorf("未知配置区块 %q", section)
 	}

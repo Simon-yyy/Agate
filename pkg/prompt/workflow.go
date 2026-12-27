@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"agate/pkg/harness"
 )
@@ -103,6 +105,9 @@ func SaveRequestState(dir string, state RequestState) error {
 // LoadRequestState 读取一条请求记录。
 func LoadRequestState(dir, requestID string) (RequestState, error) {
 	var state RequestState
+	if !filepath.IsLocal(requestID) || strings.ContainsAny(requestID, "./\\:") {
+		return state, fmt.Errorf("请求标识不能作为路径")
+	}
 	body, err := os.ReadFile(filepath.Join(dir, requestID+".json"))
 	if err != nil {
 		return state, err
@@ -159,7 +164,92 @@ func LoadSessionActiveRequest(dir, sessionKey, workspace string) (string, error)
 	return id, nil
 }
 
-// ValidateDiagnosisOutput 检查诊断说明或修复前输出是否具备最小诊断要素，拦截有 Plan 无原因说明及假设伪装结论。
+// 仅解析正文，代码围栏里的示例、引用和方案之后的确认提示都不是证据。
+func diagnosisProse(text string) string {
+	var prose strings.Builder
+	var fence string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
+			continue
+		}
+		if strings.HasPrefix(line, ">") {
+			continue
+		}
+		prose.WriteString(line)
+		prose.WriteByte('\n')
+	}
+	return prose.String()
+}
+
+var executionPrompt = regexp.MustCompile(`^(?:👉\s*)?(?:请确认方案[：:]\s*)?(?:(?:确认无误|如无异议|如确认|确认后|若同意)[，, ]*)?(?:请)?(?:回复|输入|发送|确认)?\s*[‘“'「"]?执行[’”'」"]?(?:[。！!\s]|[；;，,].*)?$`)
+
+func hasExecutionPrompt(text string) bool {
+	text = strings.TrimSpace(diagnosisProse(text))
+	line, _, _ := strings.Cut(text, "\n")
+	line = strings.NewReplacer("*", "", "`", "").Replace(line)
+	return executionPrompt.MatchString(line) && !containsAny(text, "不要执行", "请勿执行", "禁止执行", "暂不执行", "无需执行", "不要回复", "请勿回复")
+}
+
+var diagnosisField = regexp.MustCompile(`^(现象[与和及]预期|现象|问题位置[与和及]证据|位置[与和及]证据|因果解释|原因|根因|不确定项|方案依据|依据)\s*[：:]\s*(.*)$`)
+var evidenceLocator = regexp.MustCompile(`[\p{L}\d_-]+\.[[:alnum:]]+|[[:alnum:]_-]+/[[:alnum:]_-]+|第\s*\d+\s*行|[[:alnum:]_]+\(\)|(?:日志|堆栈|报错|测试|错误码)\s*[：:]?\s*\S{2,}`)
+
+func diagnosisFields(text string) [5]string {
+	var fields [5]string
+	seen := map[string]bool{}
+	for _, line := range strings.FieldsFunc(diagnosisProse(text), func(r rune) bool { return r == '\n' || r == '。' || r == '；' || r == ';' }) {
+		line = strings.TrimLeft(strings.TrimSpace(line), "#* -0123456789.、)")
+		if strings.HasPrefix(line, "[Plan]") || strings.HasPrefix(line, "修复方案") || strings.HasPrefix(line, "请确认方案") {
+			break
+		}
+		match := diagnosisField.FindStringSubmatch(strings.ReplaceAll(line, "**", ""))
+		if match == nil {
+			continue
+		}
+		value := strings.TrimSpace(match[2])
+		if seen[value] || strings.IndexFunc(value, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) < 0 ||
+			containsAny(value, "请回复", "回复执行", "待填写", "TODO") {
+			continue
+		}
+		var idx int
+		switch match[1] {
+		case "原因", "根因", "因果解释":
+			if containsAny(value, "可能", "猜测", "假设", "疑似", "待验证", "尚未确认", "未确定", "未知", "推测") {
+				continue
+			}
+			idx = 2
+		case "不确定项":
+			idx = 3
+		case "方案依据", "依据":
+			if value == "待验证" || value == "验证" || value == "先排查" {
+				continue
+			}
+			idx = 4
+		default:
+			if strings.Contains(match[1], "位置") {
+				if !evidenceLocator.MatchString(value) {
+					continue
+				}
+				idx = 1
+			}
+		}
+		if idx != 3 && (value == "无" || value == "待定" || value == "待验证" || value == "暂无") {
+			continue
+		}
+		fields[idx] = value
+		seen[value] = true
+	}
+	return fields
+}
+
+// ValidateDiagnosisOutput 按五个独立字段检查结构，不对根因真实性作语义判断。
 func ValidateDiagnosisOutput(output string, status DiagnosisStatus) error {
 	if status == DiagnosisNotApplicable {
 		return nil
@@ -170,11 +260,6 @@ func ValidateDiagnosisOutput(output string, status DiagnosisStatus) error {
 	}
 
 	hasPlanMarker := containsAny(trimmed, "[Plan]", "修复方案", "拟修改", "拟改动")
-	hasPhenomenon := containsAny(trimmed, "现象", "预期", "实际")
-	hasEvidence := containsAny(trimmed, "位置", "证据", "报错", "日志", "文件", "行")
-	hasCausal := containsAny(trimmed, "原因", "导致", "因果", "触发", "因为")
-	hasUncertainty := containsAny(trimmed, "不确定", "假设", "待验证", "已确认")
-	hasBasis := containsAny(trimmed, "依据", "验证")
 
 	if status == DiagnosisHypothesis {
 		if hasPlanMarker && !containsAny(trimmed, "排查计划") {
@@ -184,20 +269,11 @@ func ValidateDiagnosisOutput(output string, status DiagnosisStatus) error {
 	}
 
 	var missing []string
-	if !hasPhenomenon {
-		missing = append(missing, "现象与预期")
-	}
-	if !hasEvidence {
-		missing = append(missing, "问题位置与证据")
-	}
-	if !hasCausal {
-		missing = append(missing, "因果解释")
-	}
-	if !hasUncertainty {
-		missing = append(missing, "不确定项")
-	}
-	if !hasBasis {
-		missing = append(missing, "方案依据")
+	fields := diagnosisFields(trimmed)
+	for i, label := range []string{"现象与预期", "问题位置与证据", "因果解释", "不确定项", "方案依据"} {
+		if fields[i] == "" {
+			missing = append(missing, label)
+		}
 	}
 	if len(missing) > 0 {
 		if hasPlanMarker {

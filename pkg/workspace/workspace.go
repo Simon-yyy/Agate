@@ -168,7 +168,7 @@ func verifyManagedWorkspaceFile(fullPath string, expectedTarget string) (managed
 	if !cfg.AgateManaged || strings.TrimSpace(cfg.AgateDigest) == "" {
 		return false, "缺少 Agate 托管归属标识（用户自建或旧版文件）"
 	}
-	if expectedTarget != "" && cfg.AgateTarget != "" && NormalizeTarget(cfg.AgateTarget) != NormalizeTarget(expectedTarget) {
+	if cfg.AgateTarget == "" || NormalizeTarget(cfg.AgateTarget) != NormalizeTarget(expectedTarget) {
 		return false, fmt.Sprintf("文件托管目标 %q 与操作目标 %q 不一致", cfg.AgateTarget, expectedTarget)
 	}
 	if computeWorkspaceConfigDigest(cfg) != cfg.AgateDigest {
@@ -260,6 +260,10 @@ func BuildViewPlan(root string, targets []string, profiles map[agent.Kind]agent.
 	if strings.TrimSpace(root) == "" {
 		root = "."
 	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
 	knownRules := mergeRulePaths(profiles)
 	resolvedTargets, err := resolveRequestedTargets(targets, knownRules)
 	if err != nil {
@@ -307,6 +311,9 @@ func BuildViewPlan(root string, targets []string, profiles map[agent.Kind]agent.
 		sort.Strings(hiddenPaths)
 
 		wsFile := filepath.Join(root, ".ai-memory", "workspaces", target+".code-workspace")
+		if err := harness.CheckProjectPath(root, wsFile); err != nil {
+			return nil, err
+		}
 		cfg := WorkspaceConfig{
 			Folders: []WorkspaceFolder{
 				{Path: "../.."},
@@ -344,10 +351,18 @@ func ApplyViewPlan(plan *ViewPlan) ([]string, error) {
 		if !view.Supported || strings.TrimSpace(view.WorkspacePath) == "" {
 			continue
 		}
-		if _, statErr := os.Stat(view.WorkspacePath); statErr == nil {
+		if err := harness.CheckProjectPath(plan.RootDir, view.WorkspacePath); err != nil {
+			return nil, err
+		}
+		if info, statErr := os.Lstat(view.WorkspacePath); statErr == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("工作区视图不是普通文件: %s", view.WorkspacePath)
+			}
 			if managed, reason := verifyManagedWorkspaceFile(view.WorkspacePath, view.Target); !managed {
 				conflicts = append(conflicts, fmt.Sprintf("%s (%s)", filepath.Base(view.WorkspacePath), reason))
 			}
+		} else if !os.IsNotExist(statErr) {
+			return nil, statErr
 		}
 	}
 	if len(conflicts) > 0 {
@@ -359,15 +374,21 @@ func ApplyViewPlan(plan *ViewPlan) ([]string, error) {
 		if !view.Supported || strings.TrimSpace(view.WorkspacePath) == "" {
 			continue
 		}
-		dir := filepath.Dir(view.WorkspacePath)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, fmt.Errorf("创建工作区视图目录失败 [%s]: %w", dir, err)
-		}
 		data, err := json.MarshalIndent(view.Config, "", "  ")
 		if err != nil {
 			return nil, fmt.Errorf("序列化工作区视图配置失败 [%s]: %w", view.Target, err)
 		}
 		data = append(data, '\n')
+		if err := harness.CheckProjectPath(plan.RootDir, view.WorkspacePath); err != nil {
+			return written, err
+		}
+		if _, err := os.Lstat(view.WorkspacePath); err == nil {
+			if managed, reason := verifyManagedWorkspaceFile(view.WorkspacePath, view.Target); !managed {
+				return written, fmt.Errorf("工作区视图写入前复核失败: %s", reason)
+			}
+		} else if !os.IsNotExist(err) {
+			return written, err
+		}
 		if err := harness.WriteFileAtomic(view.WorkspacePath, data, 0644); err != nil {
 			return nil, fmt.Errorf("写入工作区视图文件失败 [%s]: %w", view.WorkspacePath, err)
 		}
@@ -381,7 +402,14 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 	if strings.TrimSpace(root) == "" {
 		root = "."
 	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
 	wsDir := filepath.Join(root, ".ai-memory", "workspaces")
+	if err := harness.CheckProjectPath(root, wsDir); err != nil {
+		return nil, err
+	}
 
 	restoreAll := len(targets) == 0
 	var normalized []string
@@ -402,8 +430,6 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 		}
 	}
 
-	var removed []string
-	var conflicts []string
 	if restoreAll {
 		entries, err := os.ReadDir(wsDir)
 		if err != nil {
@@ -412,27 +438,17 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 			}
 			return nil, fmt.Errorf("读取工作区视图目录失败 [%s]: %w", wsDir, err)
 		}
+		normalized = nil
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".code-workspace") {
 				continue
 			}
-			fullPath := filepath.Join(wsDir, entry.Name())
-			if managed, reason := verifyManagedWorkspaceFile(fullPath, ""); !managed {
-				conflicts = append(conflicts, fmt.Sprintf("%s (%s)", entry.Name(), reason))
-				continue
-			}
-			if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
-				return removed, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
-			}
-			removed = append(removed, fullPath)
+			normalized = append(normalized, strings.TrimSuffix(entry.Name(), ".code-workspace"))
 		}
-		sort.Strings(removed)
-		if len(conflicts) > 0 {
-			return removed, fmt.Errorf("已清理 %d 个托管视图，同时保留了用户自建或已手动编辑的文件: %s", len(removed), strings.Join(conflicts, "; "))
-		}
-		return removed, nil
 	}
 
+	var removed []string
+	var conflicts []string
 	seen := make(map[string]bool)
 	for _, t := range normalized {
 		if seen[t] {
@@ -440,15 +456,28 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 		}
 		seen[t] = true
 		fullPath := filepath.Join(wsDir, t+".code-workspace")
-		if _, err := os.Stat(fullPath); err != nil {
+		if err := harness.CheckProjectPath(root, fullPath); err != nil {
+			return removed, err
+		}
+		info, err := os.Lstat(fullPath)
+		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return removed, fmt.Errorf("检查工作区视图文件失败 [%s]: %w", fullPath, err)
 		}
+		if !info.Mode().IsRegular() {
+			return removed, fmt.Errorf("工作区视图不是普通文件: %s", fullPath)
+		}
 		if managed, reason := verifyManagedWorkspaceFile(fullPath, t); !managed {
 			conflicts = append(conflicts, fmt.Sprintf("%s (%s)", filepath.Base(fullPath), reason))
 			continue
+		}
+		if err := harness.CheckProjectPath(root, fullPath); err != nil {
+			return removed, err
+		}
+		if now, err := os.Lstat(fullPath); err != nil || !os.SameFile(info, now) || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+			return removed, fmt.Errorf("视图校验后发生变化，拒绝删除: %s", fullPath)
 		}
 		if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
 			return removed, fmt.Errorf("删除工作区视图文件失败 [%s]: %w", fullPath, err)
@@ -462,31 +491,25 @@ func RestoreViews(root string, targets []string) ([]string, error) {
 	return removed, nil
 }
 
-// BuildOpenCommand 为支持 GUI 的工具构造直接打开 workspaceFile 的命令（绝不经过 cmd.exe /c 注入）
-func BuildOpenCommand(goos string, target string, workspaceFile string) (*exec.Cmd, error) {
+// OpenTarget 在展开批量目标之前校验唯一的 GUI 启动器。
+func OpenTarget(target string) (string, error) {
 	t := NormalizeTarget(target)
-	if !isSafeTargetName(t) {
-		return nil, fmt.Errorf("非法的目标工具名称 %q", target)
+	switch t {
+	case "cursor", "windsurf", "antigravity":
+		return t, nil
+	default:
+		return "", fmt.Errorf("无法打开目标 %q，请指定单个 GUI 启动器 cursor、windsurf 或 antigravity", target)
+	}
+}
+
+// BuildOpenCommand 为支持 GUI 的工具构造直接打开 workspaceFile 的命令。
+func BuildOpenCommand(goos string, target string, workspaceFile string) (*exec.Cmd, error) {
+	bin, err := OpenTarget(target)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(workspaceFile) == "" {
 		return nil, fmt.Errorf("工作区视图文件路径不能为空")
 	}
-	if !SupportsWorkspaceView(t) {
-		return nil, fmt.Errorf("[%s] 为纯 CLI / 非 VSCode 工作区工具，不支持 GUI .code-workspace 独立视图打开，请直接在终端使用对应 CLI", t)
-	}
-
-	var bin string
-	switch t {
-	case "cursor":
-		bin = "cursor"
-	case "windsurf":
-		bin = "windsurf"
-	case "antigravity":
-		bin = "antigravity"
-	default:
-		return nil, fmt.Errorf("目标 [%s] 未绑定内建 GUI 启动器命令，请在客户端中通过 'Open Workspace from File...' 手动打开: %s", t, workspaceFile)
-	}
-
-	_ = goos
 	return exec.Command(bin, workspaceFile), nil
 }

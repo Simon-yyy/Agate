@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,11 +28,13 @@ type Entry struct {
 
 // RuleFile 区分物理存在、Git 跟踪和内容受管；不宣称客户端已加载。
 type RuleFile struct {
-	Target  AgentTarget
-	Path    string
-	Tracked bool
-	Managed bool
-	Digest  string
+	Target     AgentTarget
+	Path       string
+	Tracked    bool
+	Managed    bool
+	Digest     string // 入口声明的来源版本；指针入口仍指向完整规约。
+	BodyDigest string // 去除区块头和摘要声明后独立计算。
+	BodyValid  bool
 }
 
 type plannedFile struct {
@@ -91,8 +94,11 @@ func BuildPlan(root string, rules []byte, targets []AgentTarget, custom map[stri
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("没有待分发目标，请显式指定 --targets")
 	}
-	if len(rules) == 0 {
+	if rules == nil {
 		rules = templates.DefaultSkill
+	}
+	if emptyRules(rules) {
+		return nil, fmt.Errorf("规约正文不能为空白")
 	}
 	if strings.Contains(string(rules), "<!-- agate:") {
 		return nil, fmt.Errorf("规约正文不能包含 Agate 受管标记")
@@ -101,16 +107,19 @@ func BuildPlan(root string, rules []byte, targets []AgentTarget, custom map[stri
 	if err := p.refreshGit(); err != nil {
 		return nil, err
 	}
-	seen := make(map[AgentTarget]bool)
+	seen := make(map[string]AgentTarget)
 	for _, target := range targets {
 		profile, ok := profiles[target]
 		if !ok {
 			return nil, fmt.Errorf("未知工具 %q，请在项目配置中声明经确认的档案", target)
 		}
-		if seen[target] {
+		if previous, found := seen[profile.Path]; found {
+			if previous != target {
+				p.diagnostics = append(p.diagnostics, fmt.Sprintf("%s 与 %s 共用 %s，仅分发一次；各宿主 Hook 独立规划", previous, target, profile.Path))
+			}
 			continue
 		}
-		seen[target] = true
+		seen[profile.Path] = target
 		file := plannedFile{entry: Entry{Target: target, Path: profile.Path, Action: "create"}, mode: 0644}
 		full, pathErr := safeRulePath(root, profile.Path)
 		if pathErr != nil {
@@ -268,17 +277,16 @@ func (p *Plan) refreshGit() error {
 
 // CheckPathTracked 供原生 Hook 与规则分发共用的 Git 跟踪核对入口。
 func CheckPathTracked(root, relPath string) (bool, error) {
-	cmd := exec.Command("git", "--literal-pathspecs", "-C", root, "ls-files", "--error-unmatch", "--", relPath)
-	if _, err := cmd.Output(); err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
-			return false, nil
-		}
-		if _, statErr := os.Stat(filepath.Join(root, ".git")); statErr != nil {
+	// 目标可能已被索引以不同大小写登记，即便工作区文件暂时被删除也必须保护。
+	cmd := exec.Command("git", "--no-optional-locks", "-C", root, "ls-files", "-z", "--", ":(icase,literal)"+filepath.ToSlash(relPath))
+	out, err := cmd.Output()
+	if err != nil {
+		if _, statErr := os.Lstat(filepath.Join(root, ".git")); os.IsNotExist(statErr) {
 			return false, nil
 		}
 		return false, fmt.Errorf("核对 %s 的 Git 跟踪状态失败: %w", relPath, err)
 	}
-	return true, nil
+	return len(out) > 0, nil
 }
 
 func (p *Plan) tracked(path string) (bool, error) {
@@ -326,18 +334,10 @@ func noSymlinkPath(root, relative string) (string, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("项目根目录不存在、类型变化或被替换为符号链接")
 	}
-	current := root
-	for _, part := range strings.Split(relative, "/") {
-		current = filepath.Join(current, part)
-		info, statErr := os.Lstat(current)
-		if statErr != nil && !os.IsNotExist(statErr) {
-			return "", statErr
-		}
-		if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("规则路径不能经过符号链接: %s", relative)
-		}
+	if err := harness.CheckProjectPath(root, relative); err != nil {
+		return "", err
 	}
-	return current, nil
+	return filepath.Join(root, filepath.FromSlash(relative)), nil
 }
 
 // acquireDistributionLock 仅串行化遵循本接口的规则写入，不替代任务锁或文件访问隔离。
@@ -381,6 +381,25 @@ func (p *Plan) acquireDistributionLock() (func() error, error) {
 
 func markers(target AgentTarget) (string, string) {
 	return "<!-- agate:" + string(target) + "-rules:start -->", "<!-- agate:" + string(target) + "-rules:end -->"
+}
+
+// 两个宿主共用同一正文。新入口采用 IDE 标记，存量 CLI 标记沿用原归属。
+func ruleOwner(target AgentTarget, text string) AgentTarget {
+	if target != agent.Antigravity && target != agent.AntigravityCLI {
+		return target
+	}
+	start, end := markers(agent.AntigravityCLI)
+	if strings.Contains(text, start) || strings.Contains(text, end) {
+		return agent.AntigravityCLI
+	}
+	return agent.Antigravity
+}
+
+func ruleHeading(target AgentTarget) string {
+	if target == TargetCodex {
+		return "## Agate Codex Guardrails"
+	}
+	return "## Agate " + string(target) + " Guardrails"
 }
 
 func managedRange(existing string, target AgentTarget) (int, int, error) {
@@ -470,12 +489,18 @@ func mergeRules(existing []byte, target AgentTarget, rules []byte) ([]byte, stri
 
 func mergeRulesWithProfile(existing []byte, target AgentTarget, profile agent.Profile, rules []byte) ([]byte, string, error) {
 	text := string(existing)
+	target = ruleOwner(target, text)
 	if hasForeignManagedMarkers(text, target) {
 		return nil, "", fmt.Errorf("包含其他工具的受管区块标记，拒绝混入")
 	}
 	start, end, err := managedRange(text, target)
 	if err != nil {
 		return nil, "", err
+	}
+	if start >= 0 {
+		if _, err := inspectManagedBody(text[start:end], target, profile); err != nil {
+			return nil, "", err
+		}
 	}
 	newline := "\n"
 	if strings.Contains(text, "\r\n") {
@@ -486,10 +511,7 @@ func mergeRulesWithProfile(existing []byte, target AgentTarget, profile agent.Pr
 	if profile.Format == "pointer" {
 		body = pointerBody()
 	}
-	heading := "## Agate " + string(target) + " Guardrails"
-	if target == TargetCodex {
-		heading = "## Agate Codex Guardrails"
-	}
+	heading := ruleHeading(target)
 	block := startMarker + newline + heading + newline + "<!-- agate:rules-sha256:" + ruleDigest(rules) + " -->" + newline + strings.ReplaceAll(body, "\n", newline) + newline + endMarker
 
 	if profile.Format == "frontmatter-md" {
@@ -542,28 +564,37 @@ func mergeRulesWithProfile(existing []byte, target AgentTarget, profile agent.Pr
 	return []byte(text + separator + block + newline), "保留原正文并追加受管区块；请核验原规则是否重复或冲突", nil
 }
 
-func managedDigest(data []byte, target AgentTarget) string {
-	start, end, err := managedRange(string(data), target)
-	if err != nil || start < 0 {
-		return ""
+// inspectManagedBody 只接收经 managedRange 校验的单个区块。旧版无摘要的
+// 区块可升级，但其内容不能据此断言为已验证；指针正文不能与完整来源直接比较。
+func inspectManagedBody(block string, owner AgentTarget, profile agent.Profile) (RuleFile, error) {
+	start, end := markers(owner)
+	text := strings.ReplaceAll(block[len(start):len(block)-len(end)], "\r\n", "\n")
+	file := RuleFile{Managed: true}
+	heading, rest, _ := strings.Cut(strings.TrimPrefix(text, "\n"), "\n")
+	const prefix = "<!-- agate:rules-sha256:"
+	if !strings.Contains(text, prefix) && heading != ruleHeading(owner) {
+		file.BodyDigest = ruleDigest([]byte(text))
+		return file, nil
 	}
-	_, endMarker := markers(target)
-	block := strings.ReplaceAll(string(data[start:end-len(endMarker)]), "\r\n", "\n")
-	lines := strings.Split(block, "\n")
-	if len(lines) < 3 {
-		return ""
+	line, body, found := strings.Cut(rest, "\n")
+	file.BodyDigest = ruleDigest([]byte(body))
+	if !found || heading != ruleHeading(owner) || !strings.HasPrefix(line, prefix) || !strings.HasSuffix(line, " -->") {
+		return file, fmt.Errorf("受管正文标题或来源摘要缺失、格式异常，请人工核对后重试")
 	}
-	lines = lines[2:]
-	if len(lines) > 0 && strings.HasPrefix(lines[0], "<!-- agate:rules-sha256:") {
-		if strings.HasSuffix(lines[0], "-->") {
-			hex := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(lines[0], "<!-- agate:rules-sha256:"), "-->"))
-			if hex != "" {
-				return hex
-			}
-		}
-		lines = lines[1:]
+	declared := strings.TrimSuffix(strings.TrimPrefix(line, prefix), " -->")
+	if _, err := hex.DecodeString(declared); err != nil || len(declared) != sha256.Size*2 {
+		return file, fmt.Errorf("受管正文来源摘要无效，请人工核对后重试")
 	}
-	return ruleDigest([]byte(strings.Join(lines, "\n")))
+	file.Digest = declared
+	want := declared
+	if profile.Format == "pointer" {
+		want = ruleDigest([]byte(pointerBody()))
+	}
+	file.BodyValid = file.BodyDigest == want
+	if !file.BodyValid {
+		return file, fmt.Errorf("受管正文有差异（实际 %s，预期 %s），请先备份并核对手工修改，未自动覆盖", file.BodyDigest, want)
+	}
+	return file, nil
 }
 
 func (p *Plan) inspect(profiles map[agent.Kind]agent.Profile, targets []AgentTarget, digest string) error {
@@ -573,8 +604,12 @@ func (p *Plan) inspect(profiles map[agent.Kind]agent.Profile, targets []AgentTar
 	}
 	sort.Strings(names)
 	present := make(map[string]bool)
+	var codexDigest string
 	for _, name := range names {
 		profile := profiles[agent.Kind(name)]
+		if present[profile.Path] {
+			continue
+		}
 		full, err := safeRulePath(p.root, profile.Path)
 		if err != nil {
 			p.diagnostics = append(p.diagnostics, name+" 入口无法安全检查: "+err.Error())
@@ -592,16 +627,32 @@ func (p *Plan) inspect(profiles map[agent.Kind]agent.Profile, targets []AgentTar
 		if err != nil {
 			return err
 		}
-		version := managedDigest(data, AgentTarget(name))
-		p.inventory = append(p.inventory, RuleFile{Target: AgentTarget(name), Path: profile.Path, Tracked: tracked, Managed: version != "", Digest: version})
+		text := string(data)
+		owner := ruleOwner(AgentTarget(name), text)
+		file := RuleFile{}
+		start, end, checkErr := managedRange(text, owner)
+		if checkErr == nil && start >= 0 {
+			file, checkErr = inspectManagedBody(text[start:end], owner, profile)
+		}
+		if checkErr != nil {
+			p.diagnostics = append(p.diagnostics, profile.Path+" "+checkErr.Error())
+		}
+		file.Target, file.Path, file.Tracked = owner, profile.Path, tracked
+		if owner == TargetCodex && file.BodyValid {
+			codexDigest = file.Digest
+		}
+		p.inventory = append(p.inventory, file)
 		present[profile.Path] = true
-		if version != "" && version != digest {
-			p.diagnostics = append(p.diagnostics, profile.Path+" 的当前受管正文与待分发规约不同；只更新所选目标，不代表全部入口同版")
+		if file.Digest != "" && file.Digest != digest {
+			p.diagnostics = append(p.diagnostics, profile.Path+" 声明的来源版本与待分发规约不同；只更新所选目标，不代表全部入口同版")
 		}
 	}
 	for _, file := range p.files {
 		if file.entry.Action != "conflict" {
 			present[file.entry.Path] = true
+			if file.entry.Target == TargetCodex {
+				codexDigest = digest
+			}
 		}
 	}
 	selectedSet := make(map[AgentTarget]bool, len(targets))
@@ -617,6 +668,9 @@ func (p *Plan) inspect(profiles map[agent.Kind]agent.Profile, targets []AgentTar
 	}
 	for _, target := range targets {
 		profile := profiles[target]
+		if profile.Format == "pointer" && codexDigest != digest {
+			addDiag(profile.Path + " 的指针目标 AGENTS.md 缺失、正文未核实或来源版本不同，请核对后再使用该指针")
+		}
 		addDiag(fmt.Sprintf("%s: 仅确认规则写入路径，客户端加载及会话刷新未验证 (来源: %s，适用版本: %s)", target, profile.Source, versionLabel(profile.Version)))
 		for _, read := range profile.Reads {
 			if read == profile.Path {

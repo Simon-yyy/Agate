@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"agate/pkg/config"
 	"agate/pkg/git"
 	"agate/pkg/relay"
 )
@@ -1126,5 +1127,293 @@ func TestTaskDoneE02MessagesForPartialAndSkippedModes(t *testing.T) {
 	msg2 := out2.String()
 	if !strings.Contains(msg2, "PARTIAL") || !strings.Contains(msg2, "不可仅凭本次归档判定具备正式上线/合并条件") {
 		t.Fatalf("task done static_only 输出应明确标示 PARTIAL 且禁止宣称可上线，实际:\n%s", msg2)
+	}
+}
+
+func TestVerifyConfigCommandsAndPriority(t *testing.T) {
+	// 1. 配置 [verify] commands 串行执行通过
+	dir1 := t.TempDir()
+	cfg1 := config.VerifyConfig{Commands: []string{"echo step-one", "echo step-two"}}
+	out1 := runDynamicTestsWithConfig(dir1, false, cfg1)
+	if !out1.Passed || out1.Skipped || out1.Err != nil {
+		t.Fatalf("[verify] 正常命令应执行通过: %+v", out1)
+	}
+	if !strings.Contains(out1.Summary, "step-one") || !strings.Contains(out1.Summary, "step-two") {
+		t.Fatalf("[verify] 摘要应保留各条命令输出，实际:\n%s", out1.Summary)
+	}
+
+	// 2. 任一条命令非零退出必须失败
+	cfgFail := config.VerifyConfig{Commands: []string{"echo step-ok", "exit 2"}}
+	outFail := runDynamicTestsWithConfig(dir1, false, cfgFail)
+	if outFail.Passed || outFail.Err == nil {
+		t.Fatalf("[verify] 命令失败时必须阻断: %+v", outFail)
+	}
+
+	// 3. [verify] 命令输出 [SKIP:NO_TOOLCHAIN] 并退出 3 时，必须标记 dynamicSkipNoToolchain
+	skipCmd := `echo [SKIP:NO_TOOLCHAIN] && exit 3`
+	if runtime.GOOS != "windows" {
+		skipCmd = `echo "[SKIP:NO_TOOLCHAIN]" && exit 3`
+	}
+	outSkip := runDynamicTestsWithConfig(dir1, false, config.VerifyConfig{Commands: []string{skipCmd}})
+	if !outSkip.Passed || !outSkip.Skipped || outSkip.SkipReason != dynamicSkipNoToolchain {
+		t.Fatalf("[verify] [SKIP:NO_TOOLCHAIN] 应标记 no_toolchain: %+v", outSkip)
+	}
+	outSkipStrict := runDynamicTestsWithConfig(dir1, true, config.VerifyConfig{Commands: []string{skipCmd}})
+	if outSkipStrict.Passed || !outSkipStrict.Skipped || outSkipStrict.SkipReason != dynamicSkipNoToolchain || outSkipStrict.Err == nil {
+		t.Fatalf("严格模式必须拦截 [verify] [SKIP:NO_TOOLCHAIN]: %+v", outSkipStrict)
+	}
+
+	// 4. 根目录 verify.cmd/verify.sh 优先于 [verify] 配置
+	dir2 := t.TempDir()
+	scriptName := "verify.sh"
+	scriptBody := "#!/bin/sh\necho from-root-script\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		scriptName = "verify.cmd"
+		scriptBody = "@echo off\r\necho from-root-script\r\nexit /b 0\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir2, scriptName), []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	outPri := runDynamicTestsWithConfig(dir2, false, config.VerifyConfig{Commands: []string{"echo from-config"}})
+	if !outPri.Passed || !strings.Contains(outPri.Summary, "from-root-script") || strings.Contains(outPri.Summary, "from-config") {
+		t.Fatalf("根目录脚本应优先于 [verify] 配置执行: %+v", outPri)
+	}
+}
+
+func TestInspectFrameworkTestMultiLanguageMatrix(t *testing.T) {
+	t.Run("supported_frameworks_detected", func(t *testing.T) {
+		// Gradle
+		gradleDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(gradleDir, "build.gradle"), []byte("plugins { id 'java' }\n"), 0644)
+		if cand, ok := inspectFrameworkTest(gradleDir); !ok || cand.name != "Gradle" || cand.command != "gradle" {
+			t.Fatalf("Gradle 探测异常: ok=%v cand=%+v", ok, cand)
+		}
+
+		// Rust
+		rustDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(rustDir, "Cargo.toml"), []byte("[package]\nname=\"demo\"\n"), 0644)
+		if cand, ok := inspectFrameworkTest(rustDir); !ok || cand.name != "Rust" || cand.command != "cargo" {
+			t.Fatalf("Rust 探测异常: ok=%v cand=%+v", ok, cand)
+		}
+
+		// Python (pytest.ini / pyproject.toml / tests/test_*.py)
+		pyIniDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(pyIniDir, "pytest.ini"), []byte("[pytest]\n"), 0644)
+		if cand, ok := inspectFrameworkTest(pyIniDir); !ok || cand.name != "Python" || cand.command != "pytest" {
+			t.Fatalf("Python pytest.ini 探测异常: ok=%v cand=%+v", ok, cand)
+		}
+		pyTomlDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(pyTomlDir, "pyproject.toml"), []byte("[tool.pytest.ini_options]\ntestpaths=[\"tests\"]\n"), 0644)
+		if cand, ok := inspectFrameworkTest(pyTomlDir); !ok || cand.name != "Python" {
+			t.Fatalf("Python pyproject.toml 探测异常: ok=%v cand=%+v", ok, cand)
+		}
+		pyTestsDir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(pyTestsDir, "tests"), 0755)
+		_ = os.WriteFile(filepath.Join(pyTestsDir, "tests", "test_sample.py"), []byte("def test_ok(): assert True\n"), 0644)
+		candPy, ok := inspectFrameworkTest(pyTestsDir)
+		if !ok || candPy.name != "Python" || len(candPy.fallbacks) == 0 {
+			t.Fatalf("Python tests/test_*.py 应命中并带 Python 模块回退: ok=%v cand=%+v", ok, candPy)
+		}
+
+		// .NET SDK test project
+		dotnetDir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(dotnetDir, "MyApp.Tests"), 0755)
+		_ = os.WriteFile(filepath.Join(dotnetDir, "MyApp.Tests", "MyApp.Tests.csproj"), []byte("<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.0.0\" /></ItemGroup></Project>"), 0644)
+		if cand, ok := inspectFrameworkTest(dotnetDir); !ok || cand.name != ".NET" || cand.command != "dotnet" {
+			t.Fatalf(".NET 测试工程探测异常: ok=%v cand=%+v", ok, cand)
+		}
+
+		// PHP
+		phpDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(phpDir, "phpunit.xml"), []byte("<phpunit/>\n"), 0644)
+		if cand, ok := inspectFrameworkTest(phpDir); !ok || cand.name != "PHP" || cand.command != "phpunit" {
+			t.Fatalf("PHP 探测异常: ok=%v cand=%+v", ok, cand)
+		}
+	})
+
+	t.Run("plain_scripts_and_non_test_dotnet_not_falsely_matched", func(t *testing.T) {
+		// 仅含工具脚本的 Python 仓库不得误命中
+		plainPyDir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(plainPyDir, "tools"), 0755)
+		_ = os.WriteFile(filepath.Join(plainPyDir, "tools", "helper.py"), []byte("print('hi')\n"), 0644)
+		if cand, ok := inspectFrameworkTest(plainPyDir); ok {
+			t.Fatalf("无测试入口的普通 Python 目录不应误命中框架测试: %+v", cand)
+		}
+
+		// 不含测试包的传统 .NET 工程不得误命中
+		plainNetDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(plainNetDir, "App.csproj"), []byte("<Project><PropertyGroup><TargetFramework>net48</TargetFramework></PropertyGroup></Project>"), 0644)
+		if cand, ok := inspectFrameworkTest(plainNetDir); ok {
+			t.Fatalf("不含测试依赖的 .NET 工程不应误命中 dotnet test: %+v", cand)
+		}
+	})
+}
+
+func TestVerifyResumeAfterBreakNoTestSuiteVsNoToolchain(t *testing.T) {
+	// 场景 1：非严格无测试套件工程（如 .NET 4.x + 非标准 Python 脚本）触发熔断后，
+	// Phase 0 静态合规通过时执行 --resume-after-break 应解除熔断并清零计数，且报告诚实标示未执行动态测试。
+	dir, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dir, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "App.csproj"), []byte("<Project><PropertyGroup><TargetFramework>net48</TargetFramework></PropertyGroup></Project>"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "tools"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "tools", "run.py"), []byte("print('ok')\n"), 0644)
+	runFixesGit(t, dir, "add", ".")
+	runFixesGit(t, dir, "commit", "-m", "base")
+
+	setStreakTwo := func(targetDir string) {
+		_ = recordVerifySuccessE(targetDir)
+		if _, err := recordVerifyFailureE(targetDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recordVerifyFailureE(targetDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldCommit := flagVerifyCommit
+	oldStaged := flagStaged
+	oldStrict := flagStrict
+	oldSkipGuard := flagSkipGuard
+	oldReport := flagReport
+	oldResume := flagResumeAfterBreak
+	oldStaticOnly := flagStaticOnly
+	defer func() {
+		flagVerifyCommit = oldCommit
+		flagStaged = oldStaged
+		flagStrict = oldStrict
+		flagSkipGuard = oldSkipGuard
+		flagReport = oldReport
+		flagResumeAfterBreak = oldResume
+		flagStaticOnly = oldStaticOnly
+	}()
+
+	var outBuf bytes.Buffer
+	verifyCmd.SetOut(&outBuf)
+	defer verifyCmd.SetOut(nil)
+
+	// 场景 2（前置边界）：即使无测试套件，严格模式/空暂存/--skip-guard/--static-only 仍严禁解除熔断
+	for _, tc := range []struct {
+		name       string
+		staged     bool
+		strict     bool
+		skipGuard  bool
+		staticOnly bool
+		wantStreak int
+	}{
+		{"strict", false, true, false, false, 3},
+		{"empty_staged", true, false, false, false, 2},
+		{"skip_guard", false, false, true, false, 2},
+		{"static_only", false, false, false, true, 2},
+	} {
+		setStreakTwo(dir)
+		outBuf.Reset()
+		flagVerifyCommit = ""
+		flagStaged = tc.staged
+		flagStrict = tc.strict
+		flagSkipGuard = tc.skipGuard
+		flagStaticOnly = tc.staticOnly
+		flagReport = false
+		flagResumeAfterBreak = true
+		if err := verifyCmd.RunE(verifyCmd, nil); err == nil {
+			t.Fatalf("边界场景 %s 在 streak=2 时不得通过 --resume-after-break 解除熔断", tc.name)
+		}
+		if st, err := verifyFailureStreakE(dir); err != nil || st != tc.wantStreak {
+			t.Fatalf("边界场景 %s 后熔断计数必须保持 %d，实际 got=%d err=%v", tc.name, tc.wantStreak, st, err)
+		}
+	}
+
+	// 场景 1 验证：正常非严格 --resume-after-break --report 解除熔断
+	setStreakTwo(dir)
+	outBuf.Reset()
+	flagVerifyCommit = ""
+	flagStaged = false
+	flagStrict = false
+	flagSkipGuard = false
+	flagStaticOnly = false
+	flagReport = true
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err != nil {
+		t.Fatalf("非严格无测试套件工程在 Phase 0 通过后 --resume-after-break 应解除熔断，实际 err=%v", err)
+	}
+	if !strings.Contains(outBuf.String(), "[PASS]") || !strings.Contains(outBuf.String(), "已按人工指令解除两振熔断") {
+		t.Fatalf("解除熔断应输出 [PASS] 与提示信息，实际:\n%s", outBuf.String())
+	}
+	if st, err := verifyFailureStreakE(dir); err != nil || st != 0 {
+		t.Fatalf("解除熔断后计数必须清零，实际 got=%d err=%v", st, err)
+	}
+	reviews, err := os.ReadDir(filepath.Join(dir, ".ai-memory", "reviews"))
+	if err != nil || len(reviews) == 0 {
+		t.Fatalf("预期生成报告: err=%v count=%d", err, len(reviews))
+	}
+	reportHTML, err := os.ReadFile(filepath.Join(dir, ".ai-memory", "reviews", reviews[len(reviews)-1].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(reportHTML), "PARTIAL") || !strings.Contains(string(reportHTML), "未执行动态测试") {
+		t.Fatalf("无测试套件解除熔断生成的报告必须诚实标示 PARTIAL 且未执行动态测试")
+	}
+
+	// 场景 3：项目明确有测试框架配置（如 Cargo.toml），但环境缺少工具链 (no_toolchain) 时仍严禁解除熔断
+	dirNoTool, _ := initFixesGitRepo(t)
+	_ = os.WriteFile(filepath.Join(dirNoTool, "MAP.md"), []byte("# MAP\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(dirNoTool, "contexts"), 0755)
+	_ = os.WriteFile(filepath.Join(dirNoTool, "contexts", "context.md"), []byte("# CONTEXT\n"), 0644)
+	_ = os.WriteFile(filepath.Join(dirNoTool, "Cargo.toml"), []byte("[package]\nname=\"demo\"\n"), 0644)
+	runFixesGit(t, dirNoTool, "add", ".")
+	runFixesGit(t, dirNoTool, "commit", "-m", "base")
+	setStreakTwo(dirNoTool)
+
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitBin))
+	if _, lookErr := exec.LookPath("cargo"); lookErr == nil {
+		t.Skip("当前测试 PATH 隔离目录下仍包含 cargo，跳过缺工具链模拟")
+	}
+
+	outBuf.Reset()
+	flagVerifyCommit = ""
+	flagStaged = false
+	flagStrict = false
+	flagSkipGuard = false
+	flagStaticOnly = false
+	flagReport = false
+	flagResumeAfterBreak = true
+	if err := verifyCmd.RunE(verifyCmd, nil); err == nil {
+		t.Fatalf("命中 Cargo.toml 但缺少 cargo 工具链时，--resume-after-break 必须继续拦截")
+	}
+	if st, err := verifyFailureStreakE(dirNoTool); err != nil || st != 2 {
+		t.Fatalf("缺工具链场景下熔断计数必须保持 2，实际 got=%d err=%v", st, err)
+	}
+}
+
+func TestGitInitWindowsJunctionToProtectedHome(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("仅 Windows 支持目录联接")
+	}
+	isolateGlobalGitConfig(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.Mkdir(home, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CEILING_DIRECTORIES", root)
+	c := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "alias", "home")
+	c.Dir = root
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("建立测试联接失败 %v %s", err, out)
+	}
+	link := filepath.Join(root, "alias")
+	physical, err := git.ResolvePhysicalDir(link)
+	if err != nil || !strings.EqualFold(home, physical) {
+		t.Fatalf("联接未解析到临时主目录 %q %v", physical, err)
+	}
+	if git.AutoGitInitBlockReason(link) == "" {
+		t.Fatal("用户主目录联接必须阻止初始化")
 	}
 }

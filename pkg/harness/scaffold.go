@@ -55,6 +55,9 @@ func EnsureAgentsMap(projectName string) (bool, error) { return EnsureMap(projec
 // EnsureContext 生成工程技术上下文基线 contexts/context.md
 func EnsureContext() (bool, error) {
 	target := filepath.Join("contexts", "context.md")
+	if err := CheckProjectPath(".", target); err != nil {
+		return false, err
+	}
 	if _, err := os.Lstat(target); err == nil || !os.IsNotExist(err) {
 		return false, err
 	}

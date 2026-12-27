@@ -5,16 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"agate/pkg/git"
+	"agate/pkg/harness"
 )
 
 // NativePlanCandidate 记录由模型回复生成的候选方案。
 type NativePlanCandidate struct {
 	TurnID      string          `json:"turn_id"`
+	RequestID   string          `json:"request_id"`
+	TurnSeq     int             `json:"turn_seq"`
 	PlanSummary string          `json:"plan_summary"`
 	Diagnosis   DiagnosisStatus `json:"diagnosis"`
 	Files       []string        `json:"files"`
@@ -23,31 +25,36 @@ type NativePlanCandidate struct {
 
 // NativeSnapshot 记录统一宿主会话的完整门禁快照。
 type NativeSnapshot struct {
-	Host             string               `json:"host"`
-	SessionID        string               `json:"session_id"`
-	WorkspaceID      string               `json:"workspace_id"`
-	WorkspaceRoot      string               `json:"workspace_root,omitempty"`
-	ActiveTurnID       string               `json:"active_turn_id"`
-	ActiveTurnExplicit bool                 `json:"active_turn_explicit,omitempty"`
-	ActiveUserInput    string               `json:"active_user_input,omitempty"`
-	PrevUserInput      string               `json:"prev_user_input,omitempty"`
-	TurnSeq            int                  `json:"turn_seq,omitempty"`
-	MinResponseStep    int                  `json:"min_response_step,omitempty"`
-	MaxObservedStep    int                  `json:"max_observed_step,omitempty"`
-	ContextPath        string               `json:"context_path,omitempty"`
-	DeliveryMode     string               `json:"delivery_mode,omitempty"`
-	ObservedRead     bool                 `json:"observed_read"`
-	ObservedReadPath string               `json:"observed_read_path,omitempty"`
-	Diagnosis        DiagnosisStatus      `json:"diagnosis"`
-	DiagnosisSummary string               `json:"diagnosis_summary,omitempty"`
-	PlanCandidate    *NativePlanCandidate `json:"plan_candidate,omitempty"`
-	PlanConfirmed    bool                 `json:"plan_confirmed"`
-	ConfirmedFiles   []string             `json:"confirmed_files,omitempty"`
-	ConfirmedTurnID  string               `json:"confirmed_turn_id,omitempty"`
-	ConfirmEventID   string               `json:"confirm_event_id,omitempty"`
-	ApprovedAt       *time.Time           `json:"approved_at,omitempty"`
-	Consumed         bool                 `json:"consumed"`
-	UpdatedAt        time.Time            `json:"updated_at"`
+	Host                   string               `json:"host"`
+	SessionID              string               `json:"session_id"`
+	WorkspaceID            string               `json:"workspace_id"`
+	WorkspaceRoot          string               `json:"workspace_root,omitempty"`
+	ActiveTurnID           string               `json:"active_turn_id"`
+	ActiveTurnExplicit     bool                 `json:"active_turn_explicit,omitempty"`
+	ActiveUserInput        string               `json:"active_user_input,omitempty"`
+	PrevUserInput          string               `json:"prev_user_input,omitempty"`
+	TurnSeq                int                  `json:"turn_seq,omitempty"`
+	MinResponseStep        int                  `json:"min_response_step,omitempty"`
+	MaxObservedStep        int                  `json:"max_observed_step,omitempty"`
+	ResponseFromTranscript bool                 `json:"response_from_transcript,omitempty"`
+	TranscriptID           string               `json:"transcript_id,omitempty"`
+	UserStep               int                  `json:"user_step,omitempty"`
+	ContextPath            string               `json:"context_path,omitempty"`
+	DeliveryMode           string               `json:"delivery_mode,omitempty"`
+	ObservedRead           bool                 `json:"observed_read"`
+	ObservedReadPath       string               `json:"observed_read_path,omitempty"`
+	Diagnosis              DiagnosisStatus      `json:"diagnosis"`
+	DiagnosisSummary       string               `json:"diagnosis_summary,omitempty"`
+	PlanCandidate          *NativePlanCandidate `json:"plan_candidate,omitempty"`
+	PlanConfirmed          bool                 `json:"plan_confirmed"`
+	ConfirmedFiles         []string             `json:"confirmed_files,omitempty"`
+	ConfirmedTurnID        string               `json:"confirmed_turn_id,omitempty"`
+	ConfirmEventID         string               `json:"confirm_event_id,omitempty"`
+	ApprovalDigest         string               `json:"approval_digest,omitempty"`
+	ConfirmationHistory    map[string]string    `json:"confirmation_history,omitempty"`
+	ApprovedAt             *time.Time           `json:"approved_at,omitempty"`
+	Consumed               bool                 `json:"consumed"`
+	UpdatedAt              time.Time            `json:"updated_at"`
 }
 
 // NativeStore 提供基于磁盘和跨进程文件锁的会话快照持久化管理。
@@ -58,16 +65,24 @@ type NativeStore struct {
 // ResolveNativeStoreDir 解析并返回多宿主统一会话存储目录。
 // 规则：<gitCommonDir>/agate/requests/v2/<host>/<workspace-hash>/
 func ResolveNativeStoreDir(root, host, workspace, override string) (string, error) {
-	if strings.TrimSpace(override) != "" {
-		wsHash := hashText(filepath.Clean(firstText(workspace, root, ".")))
-		return filepath.Abs(filepath.Join(override, "v2", host, wsHash))
+	if !filepath.IsLocal(host) || filepath.Base(host) != host || host == "." {
+		return "", fmt.Errorf("原生宿主名称无效")
 	}
-	common, err := git.GetGitCommonDir(firstText(root, workspace, "."))
-	if err != nil {
-		return "", fmt.Errorf("无法确定 Git 公共目录: %w", err)
+	base := override
+	subdir := "v2"
+	if strings.TrimSpace(base) == "" {
+		common, err := git.GetGitCommonDir(firstText(root, workspace, "."))
+		if err != nil {
+			return "", fmt.Errorf("无法确定 Git 公共目录: %w", err)
+		}
+		base, subdir = common, filepath.Join("agate", "requests", "v2")
 	}
 	wsHash := hashText(filepath.Clean(firstText(workspace, root, ".")))
-	return filepath.Abs(filepath.Join(common, "agate", "requests", "v2", host, wsHash))
+	dir, err := filepath.Abs(filepath.Join(base, subdir, host, wsHash))
+	if err != nil {
+		return "", err
+	}
+	return dir, harness.CheckProjectPath(base, filepath.Join(dir, ".snapshot"))
 }
 
 // NewNativeStore 创建指定目录的 NativeStore 实例。
@@ -98,6 +113,9 @@ func (s *NativeStore) LoadSnapshot(sessionID, host, workspace string) (NativeSna
 	if err != nil {
 		return NativeSnapshot{}, err
 	}
+	if err := harness.CheckProjectPath(s.Dir, path); err != nil {
+		return NativeSnapshot{}, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -118,6 +136,10 @@ func (s *NativeStore) LoadSnapshot(sessionID, host, workspace string) (NativeSna
 	var snap NativeSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return NativeSnapshot{}, fmt.Errorf("快照损坏，拒绝受控写入: %w", err)
+	}
+	if snap.SessionID != strings.TrimSpace(sessionID) || !strings.EqualFold(host, snap.Host) ||
+		!sameWorkspacePath(snap.WorkspaceRoot, workspace) || snap.WorkspaceID != hashText(filepath.Clean(workspace)) {
+		return NativeSnapshot{}, fmt.Errorf("快照与工作区、宿主或会话不匹配")
 	}
 	return snap, nil
 }
@@ -157,30 +179,13 @@ func (s *NativeStore) SaveSnapshot(snap NativeSnapshot) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("关闭临时快照失败: %w", err)
 	}
-	if err := replaceSnapshotFile(tmpName, path); err != nil {
+	if err := harness.CheckProjectPath(s.Dir, path); err != nil {
+		return err
+	}
+	if err := harness.ReplaceAtomicFile(tmpName, path); err != nil {
 		return err
 	}
 	cleanup = false
-	return nil
-}
-
-// replaceSnapshotFile 用临时文件替换快照。Windows 上 Rename 不能覆盖已存在文件，先把旧文件移开。
-func replaceSnapshotFile(tmpName, path string) error {
-	if err := os.Rename(tmpName, path); err == nil {
-		return nil
-	} else if runtime.GOOS != "windows" {
-		return fmt.Errorf("原子替换快照失败: %w", err)
-	}
-	backup := path + ".replacing"
-	_ = os.Remove(backup)
-	if err := os.Rename(path, backup); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("移开旧快照失败: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Rename(backup, path)
-		return fmt.Errorf("原子替换快照失败: %w", err)
-	}
-	_ = os.Remove(backup)
 	return nil
 }
 
@@ -191,6 +196,9 @@ func (s *NativeStore) WithLock(sessionID string, fn func() error) error {
 	}
 	lockPath, err := s.lockFilePath(sessionID)
 	if err != nil {
+		return err
+	}
+	if err := harness.CheckProjectPath(s.Dir, lockPath); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -219,13 +227,16 @@ func UpdateDiagnosisForWorkspace(commonDir, workDir, reqID string, status Diagno
 		}
 	}
 
-	absWork, err := filepath.Abs(filepath.Clean(firstText(workDir, ".")))
+	absWork, err := NativeWorkspaceRoot(workDir)
 	if err != nil {
 		return "", "", fmt.Errorf("无法解析当前工作区路径: %w", err)
 	}
 	targetWSHash := hashText(absWork)
 
 	v2Root := filepath.Join(commonDir, "agate", "requests", "v2")
+	if err := harness.CheckProjectPath(commonDir, filepath.Join(v2Root, ".snapshot")); err != nil {
+		return "", "", err
+	}
 	hostEntries, readErr := os.ReadDir(v2Root)
 	if readErr == nil {
 		type v2Match struct {

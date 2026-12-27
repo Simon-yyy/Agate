@@ -9,6 +9,9 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"agate/pkg/git"
+	"agate/pkg/harness"
 )
 
 // NativePlanFormatGuide 返回共享的原生 Hook 候选方案登记格式说明，确保编译器信封与解析器完全一致。
@@ -22,7 +25,9 @@ func NativePlanFormatGuide() string {
   "files": ["相对仓库根路径/目标文件.go"]
 }
 ` + "```" + `
-- 字段约定：` + "`diagnosis`" + ` 仅允许 ` + "`\"confirmed\"`" + ` 或 ` + "`\"not_applicable\"`" + `；` + "`files`" + ` 必须是非空的仓库内相对路径数组；围栏之后必须保留包含「执行」字样的确认提示。`
+- 字段约定：` + "`diagnosis`" + ` 仅允许 ` + "`\"confirmed\"`" + ` 或 ` + "`\"not_applicable\"`" + `；` + "`files`" + ` 必须是非空的仓库内相对路径数组。
+- confirmed 需在方案前的正文逐项填写「现象与预期：」「问题位置与证据：」「因果解释：」「不确定项：」「方案依据：」，每项一行，证据应包含真实文件名、行号或可核对的日志。
+- 围栏后另起一行写「请回复‘执行’」。`
 }
 
 // ParseNativePlan 解析模型回复中的 ```agate-plan 标准声明块。
@@ -32,9 +37,9 @@ func ParseNativePlan(response, workspace string) *NativePlanCandidate {
 	if strings.Count(text, opening) != 1 {
 		return nil
 	}
-	_, block, _ := strings.Cut(text, opening)
+	summary, block, _ := strings.Cut(text, opening)
 	body, rest, closed := strings.Cut(block+"\n", "\n```\n")
-	if !closed || !strings.Contains(rest, "执行") {
+	if !closed || !hasExecutionPrompt(rest) {
 		return nil
 	}
 	var raw struct {
@@ -48,15 +53,14 @@ func ParseNativePlan(response, workspace string) *NativePlanCandidate {
 		return nil
 	}
 	if raw.Diagnosis == DiagnosisConfirmed {
-		if err := ValidateDiagnosisOutput(response, raw.Diagnosis); err != nil {
+		if err := ValidateDiagnosisOutput(summary, raw.Diagnosis); err != nil {
 			return nil
 		}
 	}
-	summary, _, _ := strings.Cut(response, strings.TrimPrefix(opening, "\n"))
 	cleanedFiles := make([]string, 0, len(raw.Files))
 	for _, file := range raw.Files {
 		clean := filepath.Clean(filepath.FromSlash(file))
-		if strings.TrimSpace(file) != file || clean == "." || !filepath.IsLocal(clean) {
+		if strings.TrimSpace(file) != file || clean == "." || !filepath.IsLocal(clean) || !IsTargetInConfirmedScope(clean, []string{clean}, workspace) {
 			return nil
 		}
 		cleanedFiles = append(cleanedFiles, filepath.ToSlash(clean))
@@ -86,7 +90,7 @@ func IsTargetInConfirmedScope(target string, confirmedFiles []string, workspace 
 		return false
 	}
 	rel, err := filepath.Rel(root, normTarget)
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+	if err != nil || rel == "." || !filepath.IsLocal(rel) || harness.CheckProjectPath(root, normTarget) != nil {
 		return false
 	}
 	current := root
@@ -162,7 +166,8 @@ func claimedRootsConflict(workspace string, claimed []string) bool {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		if !sameWorkspacePath(workspace, root) {
+		physical, err := git.ResolvePhysicalDir(root)
+		if err != nil || !sameWorkspacePath(workspace, physical) {
 			return true
 		}
 	}
@@ -174,6 +179,7 @@ func clearNativeApproval(snap *NativeSnapshot) {
 	snap.ConfirmedFiles = nil
 	snap.ConfirmedTurnID = ""
 	snap.ConfirmEventID = ""
+	snap.ApprovalDigest = ""
 	snap.ApprovedAt = nil
 	snap.Consumed = false
 }
@@ -202,11 +208,23 @@ func requireControlledSession(event NativeEvent, opts NativeEventOptions, snap N
 
 // ApplyNativeWorkflow 实现多宿主通用的原生生命周期流转与写入判定。
 func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDecision, error) {
-	workspace, err := filepath.Abs(firstText(opts.WorkDir, opts.RootDir, "."))
+	workspace, workDir, err := nativeDirectories(opts.WorkDir, opts.RootDir, opts.RecordDir)
 	if err != nil {
 		return NativeDecision{Block: true, Reason: "无法确定工作区路径"}, err
 	}
-	storeDir, err := ResolveNativeStoreDir(firstText(opts.RootDir, workspace), opts.Host, workspace, opts.RecordDir)
+	if event.ClaimedCWD != "" {
+		cwd, err := git.ResolvePhysicalDir(event.ClaimedCWD)
+		if err != nil || !sameWorkspacePath(cwd, workDir) {
+			return NativeDecision{Block: true, Reason: "宿主声明的调用目录与当前工作目录不符"}, fmt.Errorf("工作目录冲突")
+		}
+	}
+	if len(event.Targets) > 0 {
+		event.Targets = append([]string(nil), event.Targets...)
+		for i, target := range event.Targets {
+			event.Targets[i] = nativeTarget(workDir, target)
+		}
+	}
+	storeDir, err := ResolveNativeStoreDir(workspace, opts.Host, workspace, opts.RecordDir)
 	if err != nil {
 		return NativeDecision{Block: true, Reason: "无法解析会话存储目录"}, err
 	}
@@ -244,6 +262,8 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			snap.SessionID = sessionID
 		}
 
+		legacyApproval := snap.PlanConfirmed && strings.TrimSpace(snap.ApprovalDigest) == ""
+		const legacyReason = "旧版会话缺少可验证的授权摘要，请重新提交任务、读取新上下文并登记方案，再单独回复‘执行’"
 		switch event.Kind {
 		case NativeEventSubmit:
 			if claimedRootsConflict(workspace, event.ClaimedRoots) {
@@ -256,15 +276,37 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			confirmTurn := firstText(event.TurnID, event.EventID)
 			isConfirm := event.TrustedUser && instruction == "执行"
 
-			// 同一条确认提交重复到达：保持幂等，不更换批准范围
-			if isConfirm && snap.PlanConfirmed && snap.ConfirmEventID != "" && event.EventID != "" &&
-				snap.ConfirmEventID == event.EventID && snap.ConfirmedTurnID == confirmTurn {
-				decision = NativeDecision{Block: false, AdditionalContext: snap.ContextPath}
-				return nil
+			if legacyApproval {
+				snap.rememberLegacyApproval()
+				if isConfirm {
+					// 被拒绝的确认也可能迟到重投，必须记住标识且不授予权限。
+					snap.rememberConfirmation(event, "")
+					decision = NativeDecision{Block: true, Reason: legacyReason}
+					if err := store.SaveSnapshot(snap); err != nil {
+						actionErr = fmt.Errorf("记录旧版会话的拒绝事件失败: %w", err)
+						decision.Reason = actionErr.Error()
+					}
+					return nil
+				}
+			}
+			if isConfirm {
+				if replay, seen := snap.confirmationReplay(event); seen {
+					decision = replay
+					return nil
+				}
+				if confirmTurn == "" && (opts.Host == "claude" || event.TranscriptID != "") &&
+					(event.TranscriptID == "" || event.TranscriptID != snap.TranscriptID || event.UserStep <= snap.MaxObservedStep) {
+					decision = NativeDecision{Block: true, Reason: "无法关联新的用户确认记录，保留当前候选方案"}
+					return nil
+				}
+				if confirmTurn == snap.ActiveTurnID && confirmTurn != "" || event.HasStepBound && event.StepIndex < snap.MaxObservedStep {
+					decision = NativeDecision{Block: true, Reason: "确认事件早于候选方案或复用了请求轮次"}
+					return nil
+				}
+				snap.rememberConfirmation(event, "")
 			}
 
-			canConsume := isConfirm && snap.PlanCandidate != nil && len(snap.PlanCandidate.Files) > 0 &&
-				snap.ObservedRead && !snap.Consumed
+			canConsume := isConfirm && snap.currentCandidate()
 			nextTurnID := firstText(event.TurnID, event.EventID, fmt.Sprintf("%d", time.Now().UnixNano()))
 
 			var confirmedPreview []string
@@ -273,7 +315,7 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			}
 
 			compiled, compErr := CompilePrompt(CompileOptions{
-				RootDir:        firstText(opts.RootDir, workspace),
+				RootDir:        workspace,
 				Instruction:    instruction,
 				HookMode:       true,
 				ConfirmedFiles: confirmedPreview,
@@ -338,6 +380,8 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				snap.ConfirmedFiles = append([]string(nil), snap.PlanCandidate.Files...)
 				snap.ConfirmEventID = event.EventID
 				snap.ConfirmedTurnID = firstText(confirmTurn, nextTurnID)
+				snap.ApprovalDigest = snap.planDigest()
+				snap.rememberConfirmation(event, snap.ApprovalDigest)
 				snap.ApprovedAt = &now
 				snap.Consumed = true
 				if snap.Diagnosis == "" || snap.Diagnosis == DiagnosisUndiagnosed {
@@ -353,7 +397,10 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 			snap.PrevUserInput = snap.ActiveUserInput
 			snap.TurnSeq++
 			snap.ActiveTurnID = nextTurnID
-			snap.ActiveTurnExplicit = firstText(event.TurnID, event.EventID) != ""
+			snap.ActiveTurnExplicit = strings.TrimSpace(event.TurnID) != ""
+			snap.ResponseFromTranscript = false
+			snap.TranscriptID = event.TranscriptID
+			snap.UserStep = event.UserStep
 			snap.ActiveUserInput = instruction
 			if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
 				snap.MaxObservedStep = event.StepIndex
@@ -418,6 +465,26 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				decision = dec
 				return nil
 			}
+			if event.ParseError != "" || strings.TrimSpace(event.Text) == "" || !snap.ObservedRead || snap.PlanConfirmed || snap.Consumed {
+				decision.Reason = event.ParseError
+				return nil
+			}
+			if event.HasStepBound {
+				// Antigravity 同一步显式正文优先于记录回读，其余重复事件一律忽略。
+				upgrade := opts.Host == "antigravity" && snap.ResponseFromTranscript && !event.FromTranscript
+				if event.StepIndex <= snap.MinResponseStep || event.StepIndex < snap.MaxObservedStep ||
+					(event.StepIndex == snap.MaxObservedStep && !upgrade) {
+					return nil
+				}
+			}
+			if opts.Host == "claude" && (event.TurnID == "" || event.FromTranscript) {
+				if !event.FromTranscript || !event.HasStepBound || event.UserStep <= 0 || event.UserStep >= event.StepIndex ||
+					event.UserInput != snap.ActiveUserInput || event.TranscriptID == "" || snap.TranscriptID != event.TranscriptID ||
+					(snap.UserStep > 0 && event.UserStep != snap.UserStep) || (snap.UserStep == 0 && event.UserStep <= snap.MinResponseStep) {
+					decision.Reason = "无法证明 Claude 对话记录属于当前请求，忽略候选方案"
+					return nil
+				}
+			}
 			// 迟到的旧轮或无归属轮次回复不得登记方案
 			if snap.ActiveTurnID != "" {
 				if event.TurnID != "" && event.TurnID != snap.ActiveTurnID {
@@ -454,27 +521,23 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 					}
 				}
 			}
-			if event.HasStepBound && event.StepIndex > snap.MaxObservedStep {
+			if event.HasStepBound {
 				snap.MaxObservedStep = event.StepIndex
+				snap.ResponseFromTranscript = event.FromTranscript
 			}
-			if snap.ObservedRead {
-				if candidate := ParseNativePlan(event.Text, workspace); candidate != nil {
-					candidate.TurnID = snap.ActiveTurnID
-					snap.PlanCandidate = candidate
-					snap.Diagnosis = candidate.Diagnosis
-					snap.DiagnosisSummary = candidate.PlanSummary
-					snap.Consumed = false
-					if saveErr := store.SaveSnapshot(snap); saveErr != nil {
-						actionErr = saveErr
-						return nil
-					}
-					decision = NativeDecision{Block: false}
-					return nil
-				}
+			if candidate := ParseNativePlan(event.Text, workspace); candidate != nil {
+				candidate.TurnID = snap.ActiveTurnID
+				candidate.RequestID = RecordID(sessionID, snap.ActiveTurnID, workspace)
+				candidate.TurnSeq = snap.TurnSeq
+				snap.PlanCandidate = candidate
+				snap.Diagnosis = candidate.Diagnosis
+				snap.DiagnosisSummary = candidate.PlanSummary
+			} else if containsAny(event.Text, "撤回方案", "撤销方案", "取消方案", "撤回原方案", "撤销原方案", "```agate-plan") {
+				clearNativePlan(&snap)
+			} else if !event.HasStepBound {
+				return nil
 			}
-			if event.HasStepBound && snap.MaxObservedStep == event.StepIndex {
-				_ = store.SaveSnapshot(snap)
-			}
+			actionErr = store.SaveSnapshot(snap)
 			decision = NativeDecision{Block: false}
 			return nil
 
@@ -495,6 +558,10 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				return nil
 			}
 
+			if legacyApproval {
+				decision = NativeDecision{Block: true, Reason: legacyReason}
+				return nil
+			}
 			if !snap.ObservedRead {
 				decision = NativeDecision{Block: true, Reason: "上下文尚未交付，不能执行写入"}
 				return nil
@@ -510,7 +577,7 @@ func ApplyNativeWorkflow(opts NativeEventOptions, event NativeEvent) (NativeDeci
 				return nil
 			}
 
-			if !snap.PlanConfirmed || len(snap.ConfirmedFiles) == 0 {
+			if !snap.validApproval() || len(snap.ConfirmedFiles) == 0 {
 				decision = NativeDecision{Block: true, Reason: "方案尚未获得用户显式确认（缺少‘执行’授权），不能执行修改"}
 				return nil
 			}

@@ -29,6 +29,7 @@ func initTaskTestRepo(t *testing.T) (string, func()) {
 	_ = exec.Command("git", "-C", tempDir, "config", "user.email", "test@test.com").Run()
 
 	// 补齐架构双地图与隔离
+	_ = os.WriteFile(filepath.Join(tempDir, "MAP.md"), []byte("# MAP"), 0644)
 	_ = os.WriteFile(filepath.Join(tempDir, "AGENTS.md"), []byte("# AGENTS"), 0644)
 	_ = os.MkdirAll(filepath.Join(tempDir, "contexts"), 0755)
 	_ = os.WriteFile(filepath.Join(tempDir, "contexts", "context.md"), []byte("# CONTEXT"), 0644)
@@ -398,4 +399,3 @@ func TestTaskCmdRejectsWhitespaceAgent(t *testing.T) {
 	}
 	_ = tempDir
 }
-

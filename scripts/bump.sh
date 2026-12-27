@@ -1,128 +1,107 @@
 #!/usr/bin/env bash
-# scripts/bump.sh - Agate 语义化版本升级与发布脚本
-set -e
-
-BUMP_TYPE="${1:-patch}"
+# 版本升级与可选的显式发布
+set -euo pipefail
+BUMP_TYPE=patch
 DO_RELEASE=false
-
 for arg in "$@"; do
-    if [ "$arg" == "--release" ] || [ "$arg" == "-r" ]; then
-        DO_RELEASE=true
-    fi
+    case "$arg" in
+        --release|-r) DO_RELEASE=true ;;
+        *) BUMP_TYPE="$arg" ;;
+    esac
 done
 
-ROOT_FILE="cmd/root.go"
-if [ ! -f "$ROOT_FILE" ]; then
-    echo "[FAIL] 未找到 $ROOT_FILE，请在项目根目录下执行"
-    exit 1
-fi
+fail() { echo "[FAIL] $*" >&2; exit 1; }
+check_clean() {
+    local status
+    status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+    [[ -z "$status" ]] || fail "存在未提交变更 (uncommitted changes)，请先处理暂存、未暂存及未跟踪文件"
+}
+check_commit() {
+    check_clean
+    [[ $(git rev-parse --verify 'HEAD^{commit}') == "$COMMIT" ]] || fail "发布提交已变化"
+    [[ $(git symbolic-ref --short HEAD) == "$BRANCH" ]] || fail "发布分支已变化"
+}
 
-# 1. 提取当前版本号
-CURRENT_VERSION=$(grep -E 'version\s*=\s*"[^"]+"' "$ROOT_FILE" | sed -E 's/.*"([^"]+)".*/\1/')
-if [ -z "$CURRENT_VERSION" ]; then
-    echo "[FAIL] 无法从 $ROOT_FILE 解析当前版本号"
-    exit 1
-fi
-
-# 2. 计算新版本号
-IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
-MAJOR=${MAJOR:-0}
-MINOR=${MINOR:-0}
-PATCH=${PATCH:-0}
-
+ROOT_FILE=cmd/root.go
+[[ -f "$ROOT_FILE" && ! -L "$ROOT_FILE" ]] || fail "请从项目根目录运行，版本文件必须为普通文件"
+check_clean
+BASE=$(git rev-parse --verify 'HEAD^{commit}')
+[[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || fail "无法解析当前提交"
+CURRENT_VERSION=$(sed -nE 's/^[[:space:]]*(var |const )?version = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\2/p' "$ROOT_FILE")
+[[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "无法解析当前版本"
+IFS=. read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
 case "$BUMP_TYPE" in
-    patch)
-        PATCH=$((PATCH + 1))
-        NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
-        ;;
-    minor)
-        MINOR=$((MINOR + 1))
-        PATCH=0
-        NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
-        ;;
-    major)
-        MAJOR=$((MAJOR + 1))
-        MINOR=0
-        PATCH=0
-        NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
-        ;;
-    *)
-        # 直接指定具体版本号，如 0.2.0 或 v0.2.0
-        CLEAN_VER="${BUMP_TYPE#v}"
-        if [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            NEW_VERSION="$CLEAN_VER"
-        else
-            echo "[FAIL] 无效的版本升级类型: $BUMP_TYPE (支持: patch, minor, major 或指定版本号如 0.2.0)"
-            exit 1
-        fi
-        ;;
+    patch) NEW_VERSION="$MAJOR.$MINOR.$((PATCH + 1))" ;;
+    minor) NEW_VERSION="$MAJOR.$((MINOR + 1)).0" ;;
+    major) NEW_VERSION="$((MAJOR + 1)).0.0" ;;
+    *) NEW_VERSION="${BUMP_TYPE#v}" ;;
 esac
-
-if [ "$DO_RELEASE" = true ]; then
-    STAGED_FILES=$(git diff --cached --name-only)
-    if [ -n "$STAGED_FILES" ]; then
-        echo "[FAIL] 拒绝发布：暂存区存在未提交变更 ($STAGED_FILES)"
-        exit 1
-    fi
-    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-    if [ -z "$CURRENT_BRANCH" ] || [ "$CURRENT_BRANCH" = "HEAD" ]; then
-        echo "[FAIL] 拒绝发布：无法确定当前分支 (可能处于 detached HEAD)"
-        exit 1
-    fi
-    if git rev-parse -q --verify "refs/tags/v$NEW_VERSION" >/dev/null 2>&1; then
-        echo "[FAIL] 拒绝发布：标签 v$NEW_VERSION 已存在"
-        exit 1
-    fi
+[[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NEW_VERSION" != "$CURRENT_VERSION" ]] || fail "无效或重复的版本号"
+if "$DO_RELEASE"; then
+    BRANCH=$(git symbolic-ref --short HEAD)
+    [[ -n "$BRANCH" ]] || fail "无法确定发布分支"
+    TAGS=$(git tag --list "v$NEW_VERSION")
+    [[ -z "$TAGS" ]] || fail "标签已存在"
 fi
 
-echo "=== [Agate 版本升级] ==="
-echo "当前版本: v$CURRENT_VERSION"
-echo "升级目标: v$NEW_VERSION"
-
-# 3. 回填更新 cmd/root.go
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    sed -i '' "s/version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" "$ROOT_FILE"
+# 发布只接受预期的单文件版本差异；在提交前和提交后分别核实内容。
+check_clean
+[[ $(git rev-parse --verify 'HEAD^{commit}') == "$BASE" ]] || fail "版本基线已变化"
+EDIT='s/^([[:space:]]*(var |const )?version = ")[0-9]+\.[0-9]+\.[0-9]+(".*)$/\1'"$NEW_VERSION"'\3/'
+EXPECTED=$(git show "$BASE:$ROOT_FILE" | sed -E "$EDIT" | git hash-object --stdin)
+if [[ "$OSTYPE" == darwin* ]]; then
+    sed -E -i '' "$EDIT" "$ROOT_FILE"
 else
-    sed -i "s/version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" "$ROOT_FILE"
+    sed -E -i "$EDIT" "$ROOT_FILE"
 fi
-echo "[+] 已更新 $ROOT_FILE 版本号至 $NEW_VERSION"
+[[ $(git hash-object "$ROOT_FILE") == "$EXPECTED" ]] || fail "版本文件存在非预期差异"
+echo "已更新 v$CURRENT_VERSION 至 v$NEW_VERSION"
 
-# 4. 执行本地自检与全平台构建归档
-echo "[+] 正在触发全平台编译与归档..."
-./scripts/archive.sh
-
-# 5. 更新本地当前环境可执行文件（根据 OS 架构自适应拷贝）
-LOCAL_BIN_DIR="$HOME/.local/bin"
-mkdir -p "$LOCAL_BIN_DIR"
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    if [ -f "bin/v$NEW_VERSION/darwin/agate" ]; then
-        cp -f "bin/v$NEW_VERSION/darwin/agate" "$LOCAL_BIN_DIR/agate"
-        chmod +x "$LOCAL_BIN_DIR/agate"
-        echo "[+] 已同步刷新本地 macOS $LOCAL_BIN_DIR/agate"
-    fi
-elif [[ "$OSTYPE" == "linux"* ]]; then
-    if [ -f "bin/v$NEW_VERSION/linux/agate" ]; then
-        cp -f "bin/v$NEW_VERSION/linux/agate" "$LOCAL_BIN_DIR/agate"
-        chmod +x "$LOCAL_BIN_DIR/agate"
-        echo "[+] 已同步刷新本地 Linux $LOCAL_BIN_DIR/agate"
-    fi
-fi
-
-echo -e "\n\033[92m[✓] 本地版本升级完毕: v$NEW_VERSION\033[0m"
-
-# 6. 若指定了 --release 或在交互模式下提示
-if [ "$DO_RELEASE" = true ]; then
-    echo "[+] 正在提交并推送 Release 标签 (v$NEW_VERSION) on $CURRENT_BRANCH..."
+if "$DO_RELEASE"; then
+    CHANGES=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+    [[ "$CHANGES" == " M $ROOT_FILE" ]] || fail "检测到版本文件以外的变更"
     git add -- "$ROOT_FILE"
-    git commit -m "chore(release): bump version to v$NEW_VERSION"
-    git tag -a "v$NEW_VERSION" -m "release: v$NEW_VERSION"
-    ALLOW_AUTOMATED_PUSH=1 git push origin "$CURRENT_BRANCH"
-    ALLOW_AUTOMATED_PUSH=1 git push origin "v$NEW_VERSION"
-    echo -e "\033[92m[✓] Release 标签 v$NEW_VERSION 已推送，GitHub Actions 已自动触发云端发布！\033[0m"
+    [[ $(git rev-parse ":$ROOT_FILE") == "$EXPECTED" ]] || fail "版本文件暂存内容异常"
+    git commit --only -m "发布 v$NEW_VERSION" -- "$ROOT_FILE"
+    COMMIT=$(git rev-parse --verify 'HEAD^{commit}')
+    [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && $(git rev-parse "$COMMIT^") == "$BASE" ]] || fail "提交基线异常"
+    [[ $(git diff --name-only "$BASE" "$COMMIT") == "$ROOT_FILE" && $(git rev-parse "$COMMIT:$ROOT_FILE") == "$EXPECTED" ]] || fail "版本提交不符合预期"
+    check_commit
+    bash scripts/archive.sh "$COMMIT"
+    check_commit
 else
-    echo -e "💡 提示：如需将此版本自动发布至 GitHub Releases，可执行："
-    echo -e "   \033[96mgit add $ROOT_FILE && git commit -m \"chore(release): bump version to v$NEW_VERSION\"\033[0m"
-    echo -e "   \033[96mgit tag -a \"v$NEW_VERSION\" -m \"release: v$NEW_VERSION\"\033[0m"
-    echo -e "   \033[96mALLOW_AUTOMATED_PUSH=1 git push origin main && ALLOW_AUTOMATED_PUSH=1 git push origin v$NEW_VERSION\033[0m"
-    echo -e "   或下次直接运行: \033[93m./scripts/bump.sh --release\033[0m 自动完成全流程发布。"
+    bash scripts/archive.sh
+fi
+
+# macOS 归档没有无架构后缀的 agate，不能回退到旧目录中的同名文件。
+case "$OSTYPE" in
+    darwin*)
+        case "$(uname -m)" in
+            x86_64|amd64) LOCAL_FILE=darwin/agate_amd64 ;;
+            arm64|aarch64) LOCAL_FILE=darwin/agate_arm64 ;;
+            *) fail "归档完成，但当前 macOS 架构不受支持" ;;
+        esac ;;
+    linux*) LOCAL_FILE=linux/agate ;;
+    *) LOCAL_FILE="" ;;
+esac
+if [[ -n "$LOCAL_FILE" ]]; then
+    SRC="bin/v$NEW_VERSION/$LOCAL_FILE"
+    [[ -f "$SRC" && -x "$SRC" ]] || fail "归档后本机同步失败，缺少可执行文件 $SRC"
+    [[ $("$SRC" --version) == "agate version $NEW_VERSION" ]] || fail "本机归档版本与目标不符"
+    mkdir -p "$HOME/.local/bin"
+    cp -f "$SRC" "$HOME/.local/bin/agate"
+    chmod +x "$HOME/.local/bin/agate"
+    [[ $("$HOME/.local/bin/agate" --version) == "agate version $NEW_VERSION" ]] || fail "本机同步后版本校验失败"
+    echo "本机已同步 v$NEW_VERSION"
+fi
+
+if "$DO_RELEASE"; then
+    check_commit
+    git tag -a "v$NEW_VERSION" "$COMMIT" -m "发布 v$NEW_VERSION"
+    [[ $(git rev-parse "refs/tags/v$NEW_VERSION^{commit}") == "$COMMIT" ]] || fail "版本标签与归档提交不一致"
+    ALLOW_AUTOMATED_PUSH=1 git push origin "$COMMIT:refs/heads/$BRANCH"
+    ALLOW_AUTOMATED_PUSH=1 git push origin "refs/tags/v$NEW_VERSION"
+    echo "已推送标签 v$NEW_VERSION"
+else
+    echo "本地版本升级完成 v$NEW_VERSION，未提交或推送"
 fi

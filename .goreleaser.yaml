@@ -2,6 +2,9 @@ version: 2
 
 project_name: agate
 
+env:
+  - 'GOTOOLCHAIN=go{{ trim (mustReadFile ".go-version") }}'
+
 before:
   hooks:
     - go mod tidy
@@ -27,11 +30,11 @@ builds:
 
 archives:
   - id: default
-    format: tar.gz
+    formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
     files:
       - README.md
       - docs/*

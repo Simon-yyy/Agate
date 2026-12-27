@@ -3,14 +3,27 @@ stages:
 
 variables:
   GIT_DEPTH: "0"
+  GOTOOLCHAIN: "local"
 
 agate-verify:
   stage: verify
-  image: golang:1.21
+  parallel:
+    matrix:
+      - GO_PROFILE: minimum
+        GO_VERSION: "1.21.13"
+      # 镜像在检出源码前选定，脚本再对照 .go-version 校验。
+      - GO_PROFILE: release
+        GO_VERSION: "1.27.5"
+  image: "golang:${GO_VERSION}"
   script:
+    - go version
+    - test "$(go env GOVERSION)" = "go${GO_VERSION}"
+    - if [ "$GO_PROFILE" = release ]; then test "$GO_VERSION" = "$(cat .go-version)"; fi
+    - go vet -mod=vendor ./...
     - go build -mod=vendor -o agate ./main.go
-    - ./agate ci verify
+    - GOFLAGS=-count=1 ./agate ci verify
   artifacts:
+    name: "agate-review-${GO_PROFILE}"
     when: always
     paths:
-      - .ai-memory/reviews/
+      - .ai-memory/reviews/review-*.html

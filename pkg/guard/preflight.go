@@ -5,6 +5,7 @@ package guard
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,9 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"agate/pkg/config"
+	"agate/pkg/harness"
 )
 
 const maxScanTokenSize = 10 * 1024 * 1024 // 支持最大 10MB 单行源码扫描，防止超长行静默截断
@@ -193,6 +196,7 @@ type gitContext struct {
 	trackedMap   map[string]bool
 	ignoredCache map[string]bool
 	ignoredDirs  map[string]bool
+	indexError   error
 }
 
 func newGitContext(root string) *gitContext {
@@ -207,53 +211,44 @@ func newGitContext(root string) *gitContext {
 	checkCmd := exec.Command("git", "rev-parse", "--is-inside-work-tree")
 	checkCmd.Dir = root
 	if err := checkCmd.Run(); err != nil {
-		ctx.isGitRepo = false
+		// 仓库损坏或 Git 不可用时不能把索引覆盖缺口当作普通无仓库工程。
+		if _, statErr := os.Lstat(filepath.Join(root, ".git")); !os.IsNotExist(statErr) {
+			ctx.indexError = err
+		}
 		return ctx
 	}
 	ctx.isGitRepo = true
 
-	// 1. 一次性批量加载已跟踪文件 (耗时约 5-15ms)
-	lsCmd := exec.Command("git", "-c", "core.quotepath=false", "ls-files")
-	lsCmd.Dir = root
-	if out, err := lsCmd.Output(); err == nil {
-		scanner := newSafeScanner(strings.NewReader(string(out)))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line != "" {
-				ctx.trackedMap[filepath.ToSlash(line)] = true
-			}
+	// 路径允许空格、制表符和换行。以 NUL 分隔，不能按行切分或去除首尾空白。
+	list := func(args ...string) ([]string, error) {
+		cmd := exec.Command("git", append([]string{"ls-files", "-z"}, args...)...)
+		cmd.Dir = root
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, err
+		}
+		return strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00"), nil
+	}
+	tracked, err := list()
+	if err != nil {
+		ctx.indexError = err
+	}
+	for _, file := range tracked {
+		if file != "" {
+			ctx.trackedMap[file] = true
 		}
 	}
-
-	// 2. 一次性批量加载已忽略文件与目录清单 (AG-024 关键优化，消除数百次 check-ignore 进程调用)
-	ignoredCmd := exec.Command("git", "-c", "core.quotepath=false", "ls-files", "--others", "-i", "--exclude-standard")
-	ignoredCmd.Dir = root
-	if out, err := ignoredCmd.Output(); err == nil {
-		scanner := newSafeScanner(strings.NewReader(string(out)))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line != "" {
-				slash := filepath.ToSlash(line)
-				ctx.ignoredCache[slash] = true
-			}
+	// 忽略缓存失败时由 isIgnored 逐项查询，不放宽对已跟踪路径的检查。
+	ignored, _ := list("--others", "-i", "--exclude-standard")
+	for _, file := range ignored {
+		if file != "" {
+			ctx.ignoredCache[file] = true
 		}
 	}
-
-	// 3. 仅将被显式整体忽略的目录（以 / 结尾）加入 ignoredDirs，防止同目录下存在单个被忽略文件时误判整个父目录已忽略
-	ignoredDirCmd := exec.Command("git", "-c", "core.quotepath=false", "ls-files", "--others", "-i", "--exclude-standard", "--directory")
-	ignoredDirCmd.Dir = root
-	if out, err := ignoredDirCmd.Output(); err == nil {
-		scanner := newSafeScanner(strings.NewReader(string(out)))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line != "" {
-				slash := filepath.ToSlash(line)
-				if strings.HasSuffix(slash, "/") {
-					if dir := strings.TrimSuffix(slash, "/"); dir != "" {
-						ctx.ignoredDirs[dir] = true
-					}
-				}
-			}
+	dirs, _ := list("--others", "-i", "--exclude-standard", "--directory")
+	for _, file := range dirs {
+		if strings.HasSuffix(file, "/") {
+			ctx.ignoredDirs[strings.TrimSuffix(file, "/")] = true
 		}
 	}
 
@@ -290,7 +285,7 @@ func (c *gitContext) isIgnored(slashPath string) bool {
 	}
 
 	// 缓存未命中时的保底单文件查询并持久化至缓存
-	cmd := exec.Command("git", "check-ignore", "-q", slashPath)
+	cmd := exec.Command("git", "check-ignore", "-q", "--", slashPath)
 	cmd.Dir = c.root
 	ignored := (cmd.Run() == nil)
 	c.ignoredCache[slashPath] = ignored
@@ -388,71 +383,85 @@ func isSafeEnvTemplate(baseName string) bool {
 	}
 }
 
-// matchForbiddenPrivatePath 判断相对路径或文件名是否命中敏感私有配置或受管备份资产
-func matchForbiddenPrivatePath(slashRel, baseName string) (string, bool) {
-	norm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(slashRel)))
-	if norm == ".agate/config.local.toml" {
+// ForbiddenPrivatePath 为工作区、Git 快照及审查报告提供相同的私有路径规则。
+func ForbiddenPrivatePath(slashRel string) (string, bool) {
+	norm := strings.ToLower(strings.ReplaceAll(slashRel, "\\", "/"))
+	if norm == ".agate/config.local.toml" || strings.HasSuffix(norm, "/.agate/config.local.toml") {
 		return "本机私有配置文件，严禁提交至版本库", true
 	}
-	return matchForbiddenPrivateFile(baseName)
-}
-
-// matchForbiddenPrivateFile 判断文件名是否命中敏感私有配置或受管备份资产
-func matchForbiddenPrivateFile(baseName string) (string, bool) {
-	if msg, ok := stagedForbiddenBaseNames[baseName]; ok {
+	lower := filepath.Base(norm)
+	if msg, ok := stagedForbiddenBaseNames[lower]; ok {
 		return msg, true
 	}
-	lower := strings.ToLower(baseName)
 	if strings.HasPrefix(lower, ".env.") && !isSafeEnvTemplate(lower) {
 		return "环境密钥配置，严禁提交至版本库", true
 	}
-	if strings.HasSuffix(lower, ".agate.bak") {
+	if strings.HasSuffix(lower, ".agate.bak") || strings.HasSuffix(lower, ".agate-backup") {
 		return "Agate 钩子/配置备份文件，应放入 .git/info/exclude 隔离或清理", true
 	}
 	return "", false
 }
 
-// auditForbiddenFiles 检查是否存在被追踪或未隔离的私有配置文件
+// incomplete 保留未能审计的路径和错误类别。同一文件可能被多项检查读取，避免重复报告。
+func (res *AuditResult) incomplete(root, path, operation string, err error) {
+	if err == nil {
+		return
+	}
+	if rel, relErr := filepath.Rel(root, path); relErr == nil {
+		path = filepath.ToSlash(rel)
+	}
+	for _, v := range res.Violations {
+		if v.Category == "审计不完整" && v.File == path {
+			return
+		}
+	}
+	res.Violations = append(res.Violations, Violation{
+		Level: "ERROR", Category: "审计不完整", File: path,
+		Message:    MaskSensitiveText(fmt.Sprintf("%s失败，无法完成检查: %v", operation, err)),
+		Suggestion: "请检查文件权限、单行长度和 Git 对象完整性后重试",
+	})
+}
+
 func auditForbiddenFiles(root string, res *AuditResult, gitCtx *gitContext) {
+	// 路径级禁令覆盖完整索引，包括依赖目录、忽略目录和工作区中已经删除的索引文件。
+	res.incomplete(root, root, "列出 Git 跟踪文件", gitCtx.indexError)
+	var blocked []string
+	for name := range gitCtx.trackedMap {
+		if _, ok := ForbiddenPrivatePath(name); ok {
+			blocked = append(blocked, name)
+		}
+	}
+	sort.Strings(blocked)
+	for _, name := range blocked {
+		msg, _ := ForbiddenPrivatePath(name)
+		res.Violations = append(res.Violations, Violation{
+			Level: "ERROR", Category: "私有文件泄露", File: name,
+			Message:    msg + " (当前已被 Git 跟踪，随时会被提交)",
+			Suggestion: "请将私有文件移出索引，并运行 agate isolate",
+		})
+	}
+
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		if d.IsDir() {
-			if isCommonIgnoredDir(d.Name()) {
+			if path != root && isCommonIgnoredDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-
 		rel, _ := filepath.Rel(root, path)
-		slashRel := filepath.ToSlash(rel)
-		baseName := d.Name()
-
-		msg, matched := matchForbiddenPrivatePath(slashRel, baseName)
-		if !matched {
+		name := filepath.ToSlash(rel)
+		if gitCtx.isTracked(name) {
 			return nil
 		}
-
-		tracked := gitCtx.isTracked(slashRel)
-		ignored := gitCtx.isIgnored(slashRel)
-
-		// 若已跟踪入库，或未被本地忽略，则报告违规
-		if tracked || !ignored {
-			level := "ERROR"
-			detailMsg := msg
-			if tracked {
-				detailMsg = fmt.Sprintf("%s (当前已被 Git 跟踪，随时会被提交)", msg)
-			} else {
-				detailMsg = fmt.Sprintf("%s (当前未被 .git/info/exclude 忽略，存在泄露风险)", msg)
-			}
-
+		if msg, ok := ForbiddenPrivatePath(name); ok && !gitCtx.isIgnored(name) {
 			res.Violations = append(res.Violations, Violation{
-				Level:      level,
-				Category:   "私有文件泄露",
-				File:       slashRel,
-				Message:    detailMsg,
-				Suggestion: "运行 `agate isolate` 将其加入本地忽略，若已跟踪请执行 `git rm --cached <文件>`",
+				Level: "ERROR", Category: "私有文件泄露", File: name,
+				Message:    msg + " (当前未被 .git/info/exclude 忽略，存在泄露风险)",
+				Suggestion: "运行 agate isolate 将其加入本地忽略",
 			})
 		}
 		return nil
@@ -503,6 +512,7 @@ func auditBinaryAndLargeFiles(root string, res *AuditResult, gitCtx *gitContext,
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
@@ -512,7 +522,7 @@ func auditBinaryAndLargeFiles(root string, res *AuditResult, gitCtx *gitContext,
 
 		// 忽略依赖、构建产物与缓存目录
 		if d.IsDir() {
-			if isCommonIgnoredDir(d.Name()) {
+			if path != root && isCommonIgnoredDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -545,7 +555,9 @@ func auditBinaryAndLargeFiles(root string, res *AuditResult, gitCtx *gitContext,
 			ignored := gitCtx.isIgnored(slashRel)
 
 			if tracked || !ignored {
-				if fi, err := d.Info(); err == nil {
+				if fi, err := d.Info(); err != nil {
+					res.incomplete(root, path, "读取图片信息", err)
+				} else {
 					size := fi.Size()
 					if isDocOrAssetPath(slashRel) {
 						if size > maxFileSizeBytes {
@@ -581,7 +593,9 @@ func auditBinaryAndLargeFiles(root string, res *AuditResult, gitCtx *gitContext,
 			return nil
 		}
 
-		if fi, err := d.Info(); err == nil && fi.Size() > maxFileSizeBytes {
+		if fi, err := d.Info(); err != nil {
+			res.incomplete(root, path, "读取文件信息", err)
+		} else if fi.Size() > maxFileSizeBytes {
 			if gitCtx.isTracked(slashRel) || !gitCtx.isIgnored(slashRel) {
 				res.Violations = append(res.Violations, Violation{
 					Level:      "ERROR",
@@ -661,13 +675,14 @@ func auditHardcodedPaths(root string, res *AuditResult, gitCtx *gitContext, absP
 	}
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
 		slashPath := filepath.ToSlash(rel)
 
 		if d.IsDir() {
-			if isCommonIgnoredDir(d.Name()) || d.Name() == "docs" || slashPath == "internal/templates" || strings.HasPrefix(slashPath, "internal/templates/") {
+			if path != root && (isCommonIgnoredDir(d.Name()) || d.Name() == "docs" || slashPath == "internal/templates" || strings.HasPrefix(slashPath, "internal/templates/")) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -691,6 +706,7 @@ func auditHardcodedPaths(root string, res *AuditResult, gitCtx *gitContext, absP
 
 		f, err := os.Open(path)
 		if err != nil {
+			res.incomplete(root, path, "打开文件", err)
 			return nil
 		}
 		defer f.Close()
@@ -722,6 +738,7 @@ func auditHardcodedPaths(root string, res *AuditResult, gitCtx *gitContext, absP
 			}
 		}
 
+		res.incomplete(root, path, "扫描源码", scanner.Err())
 		return nil
 	})
 }
@@ -730,11 +747,15 @@ func auditHardcodedPaths(root string, res *AuditResult, gitCtx *gitContext, absP
 func auditVendorCleanliness(root string, res *AuditResult) {
 	vendorDir := filepath.Join(root, "vendor")
 	if fi, err := os.Stat(vendorDir); err != nil || !fi.IsDir() {
+		if err != nil && !os.IsNotExist(err) {
+			res.incomplete(root, vendorDir, "读取依赖目录", err)
+		}
 		return
 	}
 
 	_ = filepath.WalkDir(vendorDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		rel, _ := filepath.Rel(vendorDir, path)
@@ -791,10 +812,11 @@ func auditTemporaryAndScratchFiles(root string, res *AuditResult, gitCtx *gitCon
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		if d.IsDir() {
-			if isCommonIgnoredDir(d.Name()) {
+			if path != root && isCommonIgnoredDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -833,13 +855,14 @@ func auditContentHygiene(root string, res *AuditResult, gitCtx *gitContext, todo
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			res.incomplete(root, path, "遍历目录", err)
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
 		slashPath := filepath.ToSlash(rel)
 
 		if d.IsDir() {
-			if isCommonIgnoredDir(d.Name()) || d.Name() == "docs" || slashPath == "internal/templates" || strings.HasPrefix(slashPath, "internal/templates/") {
+			if path != root && (isCommonIgnoredDir(d.Name()) || d.Name() == "docs" || slashPath == "internal/templates" || strings.HasPrefix(slashPath, "internal/templates/")) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -862,6 +885,7 @@ func auditContentHygiene(root string, res *AuditResult, gitCtx *gitContext, todo
 
 		f, err := os.Open(path)
 		if err != nil {
+			res.incomplete(root, path, "打开文件", err)
 			return nil
 		}
 		defer f.Close()
@@ -919,50 +943,54 @@ func auditContentHygiene(root string, res *AuditResult, gitCtx *gitContext, todo
 				})
 			}
 		}
+		res.incomplete(root, path, "扫描源码", scanner.Err())
 		return nil
 	})
 }
 
-// auditArchitectureMaps 检查 3-Hop 寻路地图是否完整（若工程已挂载护栏，双地图必须成对完备）
+// auditArchitectureMaps 只在新地图不存在时识别旧版地图。Codex 规约不能充当地图。
 func auditArchitectureMaps(root string, res *AuditResult) {
-	agentsPath := filepath.Join(root, "MAP.md")
-	if _, err := os.Stat(agentsPath); os.IsNotExist(err) {
-		// 兼容旧版项目地图，升级时可由 `agate init` 迁移至 MAP.md。
-		agentsPath = filepath.Join(root, "AGENTS.md")
-	}
-	contextPath := filepath.Join(root, "contexts", "context.md")
+	checkMapPair(root, res, func(rel string) ([]byte, error) {
+		if err := harness.CheckProjectPath(root, rel); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(filepath.Join(root, rel))
+	})
+}
 
-	hasAgents := false
-	if fi, err := os.Stat(agentsPath); err == nil && !fi.IsDir() && fi.Size() > 0 {
-		hasAgents = true
+func checkMapPair(root string, res *AuditResult, read func(string) ([]byte, error)) {
+	load := func(rel string) ([]byte, bool) {
+		data, err := read(rel)
+		if os.IsNotExist(err) {
+			return nil, false
+		}
+		if err != nil {
+			res.incomplete(root, filepath.Join(root, rel), "读取地图", err)
+		}
+		return bytes.TrimSpace(data), true
 	}
-
-	hasContext := false
-	if fi, err := os.Stat(contextPath); err == nil && !fi.IsDir() && fi.Size() > 0 {
-		hasContext = true
+	project, hasProject := load("MAP.md")
+	context, hasContext := load("contexts/context.md")
+	validMap := len(project) > 0
+	if !hasProject {
+		legacy, _ := load("AGENTS.md")
+		validMap = harness.IsLegacyMap(legacy)
+		if !hasContext && !validMap && !bytes.Contains(legacy, []byte("agate:codex-rules:")) {
+			return // 未接入 Agate 的普通仓库
+		}
 	}
-
-	// 若工程未挂载 agate 护栏且两个地图均不存在，不做强制拦截（平滑兼容普通工程）
-	if !hasAgents && !hasContext {
-		return
-	}
-
-	if hasAgents && !hasContext {
+	missing := func(rel string) {
 		res.Violations = append(res.Violations, Violation{
-			Level:      "ERROR",
-			Category:   "架构地图缺失",
-			File:       filepath.Join("contexts", "context.md"),
-			Message:    "检测到 MAP.md 但缺失 contexts/context.md 技术契约地图，3-Hop 寻路链条断裂",
-			Suggestion: "执行 `agate init` 补齐 contexts/context.md 或手动创建",
+			Level: "ERROR", Category: "架构地图缺失", File: rel,
+			Message:    rel + " 缺失或为空，3-Hop 寻路链条断裂",
+			Suggestion: "请补齐 MAP.md 和 contexts/context.md，暂存检查时需同时加入索引",
 		})
-	} else if !hasAgents && hasContext {
-		res.Violations = append(res.Violations, Violation{
-			Level:      "ERROR",
-			Category:   "架构地图缺失",
-			File:       "MAP.md",
-			Message:    "检测到 contexts/context.md 但缺失 MAP.md 模块地图，3-Hop 寻路链条断裂",
-			Suggestion: "执行 `agate init` 补齐 MAP.md 架构地图或手动创建",
-		})
+	}
+	if !validMap {
+		missing("MAP.md")
+	}
+	if len(context) == 0 {
+		missing("contexts/context.md")
 	}
 }
 
@@ -993,8 +1021,8 @@ var (
 	stagedForbiddenBaseNames = map[string]string{
 		".env":       "环境密钥配置，严禁提交至版本库",
 		".env.local": "本地密钥配置，严禁提交至版本库",
-		"TASK.md":    "AI 任务工作状态草稿，应放入 .git/info/exclude 隔离",
-		"MEMORY.md":  "AI 记忆文件，应放入 .git/info/exclude 隔离",
+		"task.md":    "AI 任务工作状态草稿，应放入 .git/info/exclude 隔离",
+		"memory.md":  "AI 记忆文件，应放入 .git/info/exclude 隔离",
 	}
 
 	stagedValidCodeExts = map[string]bool{
@@ -1053,7 +1081,19 @@ func RunStagedChangesAuditWithSnapshot(repoRoot, configRoot, treeRef string, ent
 			continue
 		}
 
-		// 0. 检查 vendor/ 目录污染与依赖冗余
+		// 0. 检查私有文件泄露（含 .agate/config.local.toml、.env.* 与 *.agate.bak）
+		if msg, ok := ForbiddenPrivatePath(slashPath); ok {
+			res.Violations = append(res.Violations, Violation{
+				Level:      "ERROR",
+				Category:   "私有文件泄露",
+				File:       slashPath,
+				Message:    fmt.Sprintf("%s (当前位于暂存区，一旦提交将泄露至版本库)", msg),
+				Suggestion: fmt.Sprintf("执行 `git rm --cached %s` 移出暂存区，并运行 `agate isolate` 加入隐形隔离", slashPath),
+			})
+			continue
+		}
+
+		// 1. 检查 vendor/ 目录污染与依赖冗余
 		if strings.HasPrefix(slashPath, "vendor/") {
 			if strings.Contains(slashPath, "/.github/") || strings.HasSuffix(slashPath, "/.github") {
 				res.Violations = append(res.Violations, Violation{
@@ -1088,18 +1128,6 @@ func RunStagedChangesAuditWithSnapshot(repoRoot, configRoot, treeRef string, ent
 					Suggestion: "请确认是否需要提交 vendor 目录，或运行 `go mod tidy && go mod vendor` 保持依赖纯净",
 				})
 			}
-			continue
-		}
-
-		// 1. 检查私有文件泄露（含 .agate/config.local.toml、.env.* 与 *.agate.bak）
-		if msg, ok := matchForbiddenPrivatePath(slashPath, baseName); ok {
-			res.Violations = append(res.Violations, Violation{
-				Level:      "ERROR",
-				Category:   "私有文件泄露",
-				File:       slashPath,
-				Message:    fmt.Sprintf("%s (当前位于暂存区，一旦提交将泄露至版本库)", msg),
-				Suggestion: fmt.Sprintf("执行 `git rm --cached %s` 移出暂存区，并运行 `agate isolate` 加入隐形隔离", slashPath),
-			})
 			continue
 		}
 
@@ -1260,35 +1288,42 @@ func isStagedSymlinkRef(root, treeRef, slashPath string) bool {
 	return strings.HasPrefix(string(out), "120000 ")
 }
 
-func hasStagedNonEmptyBlobRef(root, treeRef, slashPath string) bool {
-	size, err := getStagedFileSizeRef(root, treeRef, slashPath)
-	return err == nil && size > 0
+// ReadSnapshotDocument 从固定树或当前索引获取文档。先读对象标识，区分缺失和读取失败。
+func ReadSnapshotDocument(root, treeRef, rel string) ([]byte, error) {
+	if strings.HasPrefix(treeRef, "-") {
+		return nil, fmt.Errorf("无效的 Git 快照标识")
+	}
+	args := []string{"ls-files", "--stage", "-z"}
+	if treeRef != "" {
+		args = []string{"ls-tree", "-z", treeRef}
+	}
+	cmd := exec.Command("git", append(args, "--", rel)...)
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("查询 Git 文档对象失败: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, os.ErrNotExist
+	}
+	header, name, ok := strings.Cut(strings.TrimSuffix(string(out), "\x00"), "\t")
+	fields := strings.Fields(header)
+	if !ok || name != rel || len(fields) != 3 || !strings.HasPrefix(fields[0], "100") {
+		return nil, fmt.Errorf("Git 文档不是唯一的普通文件")
+	}
+	oid := fields[1]
+	if treeRef != "" {
+		oid = fields[2]
+	}
+	cmd = exec.Command("git", "cat-file", "blob", oid)
+	cmd.Dir = root
+	return cmd.Output()
 }
 
 func auditStagedArchitectureMapsRef(root, treeRef string, res *AuditResult) {
-	hasAgents := hasStagedNonEmptyBlobRef(root, treeRef, "MAP.md") || hasStagedNonEmptyBlobRef(root, treeRef, "AGENTS.md")
-	hasContext := hasStagedNonEmptyBlobRef(root, treeRef, "contexts/context.md")
-
-	if !hasAgents && !hasContext {
-		return
-	}
-	if hasAgents && !hasContext {
-		res.Violations = append(res.Violations, Violation{
-			Level:      "ERROR",
-			Category:   "架构地图缺失",
-			File:       filepath.Join("contexts", "context.md"),
-			Message:    "暂存区索引中存在 MAP.md 但缺失 contexts/context.md 技术契约地图，3-Hop 寻路链条断裂",
-			Suggestion: "执行 `git add contexts/context.md` 或运行 `agate init` 补齐",
-		})
-	} else if !hasAgents && hasContext {
-		res.Violations = append(res.Violations, Violation{
-			Level:      "ERROR",
-			Category:   "架构地图缺失",
-			File:       "MAP.md",
-			Message:    "暂存区索引中存在 contexts/context.md 但缺失 MAP.md 模块地图，3-Hop 寻路链条断裂",
-			Suggestion: "执行 `git add MAP.md` 或运行 `agate init` 补齐",
-		})
-	}
+	checkMapPair(root, res, func(rel string) ([]byte, error) {
+		return ReadSnapshotDocument(root, treeRef, rel)
+	})
 }
 
 func getStagedFileSizeRef(root, treeRef, slashPath string) (int64, error) {

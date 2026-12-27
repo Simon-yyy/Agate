@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="agate-evidence" content="task={{.TaskID}};role={{.RelayRole}};snapshot={{.SnapshotDigest}};verify_mode={{.VerifyMode}};static={{.StaticStatus}};dynamic={{.DynamicStatus}};diff_source={{.DiffSource}}">
+  <meta name="agate-evidence" content="schema_version={{.SchemaVersion}};task={{urlquery .TaskID}};role={{.RelayRole}};snapshot={{.SnapshotDigest}};verify_mode={{.VerifyMode}};static={{.StaticStatus}};dynamic={{.DynamicStatus}};overall_status={{.Status}};diff_status={{.DiffStatus}};policy_digest={{.PolicyDigest}};tool_version={{urlquery .ToolVersion}};diff_source={{urlquery .DiffSource}}">
   <title>Agate 协同审查与物证报告 - {{.ProjectName}}</title>
   <style>
     :root {
@@ -348,13 +348,20 @@
       {{end}}
     </div>
 
+    {{if .PolicyDigest}}
+    <p style="font-size:13px;overflow-wrap:anywhere;">Agate {{.ToolVersion}} · 验证策略 SHA-256 <code>{{.PolicyDigest}}</code></p>
+    {{end}}
+    {{if eq .VerifyMode "reused"}}
+    <p>已核验并复用测试角色在相同快照和验证策略下的完整物证。本次归档未重新执行检查。</p>
+    {{end}}
+
     <!-- 1. 任务目标与方案看板 -->
     <details class="section-card" open>
       <summary class="section-header">
         <div class="section-title-wrap">
           <span>📋 阶段任务目标与方案看板 (TASK.md)</span>
         </div>
-        <span class="badge-count">工作台</span>
+        <span class="badge-count">生成报告时的工作区</span>
       </summary>
       <div class="section-content">
         {{if .TaskContent}}
@@ -378,7 +385,7 @@
         {{else if .AuditResult.Violations}}
         <span class="meta-badge" style="font-size: 11px; padding: 2px 8px; background: var(--warn-bg); color: var(--warn);">有警示项</span>
         {{else}}
-        <span class="meta-badge pass" style="font-size: 11px; padding: 2px 8px;">7 大卡口全绿</span>
+        <span class="meta-badge pass" style="font-size: 11px; padding: 2px 8px;">本次静态审计通过</span>
         {{end}}
       </summary>
       <div class="section-content">
@@ -407,10 +414,12 @@
           </div>
           {{end}}
         </div>
+        {{else if or (eq .StaticStatus "failed") (eq .StaticStatus "blocked") .AuditResult.HasErrors}}
+        <div class="violation-card ERROR">静态审计未通过。{{if .StaticReason}}{{.StaticReason}}{{end}}</div>
         {{else}}
         <div style="color: var(--pass); font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px;">
           <span>✔</span>
-          <span>7 大红线全量通过：未检测到密钥泄露、大文件残留、机器绝对路径、调试断点、未完工占位符或架构断链。</span>
+          <span>本次静态审计范围内未发现阻断项。</span>
         </div>
         {{end}}
       </div>
@@ -480,10 +489,10 @@
         <div class="section-title-wrap">
           <span>📐 架构技术契约基线 (contexts/context.md)</span>
         </div>
-        <span class="badge-count">约束基线</span>
+        <span class="badge-count">{{.ContextSource}}</span>
       </summary>
       <div class="section-content">
-        {{if .ContextContent}}
+        {{if .ContextError}}\n        <pre class="code-block">{{.ContextError}}</pre>\n        {{else if .ContextContent}}
         <pre class="code-block">{{.ContextContent}}</pre>
         {{else}}
         <div style="color: var(--text-muted); font-size: 13px;">（未检测到 contexts/context.md）</div>

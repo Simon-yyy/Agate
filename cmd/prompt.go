@@ -66,13 +66,13 @@ TASK.md 任务看板与 MEMORY.md 避坑卡片进行确定性动态锚定，生�
 			if reqID == "" {
 				return &UsageError{Err: errors.New("--set-diagnosis 必须同时指定 --request-id")}
 			}
-			commonDir, dirErr := git.GetGitCommonDir(".")
-			if dirErr != nil {
-				return dirErr
-			}
-			workDir, wdErr := os.Getwd()
+			workDir, wdErr := prompt.NativeWorkspaceRoot(".")
 			if wdErr != nil {
 				return wdErr
+			}
+			commonDir, dirErr := git.GetGitCommonDir(workDir)
+			if dirErr != nil {
+				return dirErr
 			}
 			updatedID, updatedStatus, diagErr := prompt.UpdateDiagnosisForWorkspace(commonDir, workDir, reqID, prompt.DiagnosisStatus(setDiag), evidence)
 			if diagErr != nil {

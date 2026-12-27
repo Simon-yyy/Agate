@@ -1,0 +1,656 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="2026-12-18 HarnessGate 设计与实现复审。对照早期目标、过程记录、当前实现与本仓装配状态，修订上一版 30 项判断。">
+<title>HarnessGate 设计与实现复审 · 2026-12-18</title>
+<style>
+:root {
+  --paper:#fff; --ink:#162638; --copy:#24374a; --meta:#526579; --rule:#cdd8e0;
+  --blue:#095c9f; --wash:#f2f6f9; --selected:#edf7ff; --p1:#ab2c23; --p2:#855206; --p3:#415d73;
+  --mono:Consolas,"SFMono-Regular","Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--paper);color:var(--copy);font:16px/1.82 "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;overflow-wrap:anywhere}
+main,.wrap,footer{width:min(100% - 3rem,65rem);margin-inline:auto}
+a{color:var(--blue);text-underline-offset:.22em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+a:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+code,.mono,time,.num,.level{font-family:var(--mono);font-variant-numeric:tabular-nums}
+code{font-size:.94em;color:var(--ink)}
+h1,h2,h3,strong{color:var(--ink)}
+h1,h2,h3{line-height:1.4;margin:0;text-wrap:balance}
+h1{font-size:clamp(1.9rem,4vw,2.7rem);margin:1.55rem 0 .5rem}
+h2{font-size:1.5rem}
+h3{font-size:1.18rem}
+p{margin:.55rem 0}
+header{padding:1.55rem 0 1.8rem}
+.stamp,.row,.foot{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.5rem}
+.stamp{padding-bottom:.65rem;border-bottom:3px solid var(--ink);font-size:.93rem;color:var(--meta)}
+.stamp strong{font-weight:700}
+.meta,.note,footer,.sources,.hint{color:var(--meta);font-size:.9rem}
+.meta{display:flex;gap:.15rem 1.5rem;flex-wrap:wrap}
+.meta span{display:inline-block}
+nav{position:sticky;z-index:1;top:0;border-block:1px solid var(--rule);background:var(--paper)}
+nav .wrap{display:flex;gap:.5rem 1.55rem;align-items:center}
+nav a{padding:.78rem 0;line-height:1.45;text-decoration:none;color:var(--ink);font-size:.91rem;font-weight:600}
+nav a:hover,nav a:focus-visible{text-decoration:underline}
+nav .home{margin-left:auto;color:var(--blue)}
+section{padding-top:2.8rem}
+#decision{padding-top:2rem}
+.lead{font-size:1.08rem;max-width:53em;margin:.65rem 0 1rem}
+.lead b{color:var(--p1)}
+.decision-grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(17rem,1fr);gap:2.75rem;align-items:center}
+.scale{display:flex;gap:3px;margin:.25rem 0 .5rem;height:.6rem}
+.scale span{background:currentColor}
+.p1{color:var(--p1)}.p2{color:var(--p2)}.p3{color:var(--p3)}
+.legend{display:flex;gap:1rem;justify-content:space-between;font-size:.93rem}
+.legend a{font-weight:700}
+.callout{background:var(--wash);padding:1.05rem 1.3rem;margin-top:1.05rem;font-size:.94rem}
+.callout p{margin:.15rem 0}
+.heading{border-bottom:2px solid var(--ink);padding-bottom:.75rem;margin-bottom:.65rem}
+ul,ol{padding-left:1.35rem;margin:.75rem 0}
+li+li{margin-top:.4rem}
+table{width:100%;border-collapse:collapse;line-height:1.65;font-size:.94rem}
+td,th{text-align:left;vertical-align:top;border-bottom:1px solid var(--rule);padding:.65rem .65rem .65rem 0}
+th{color:var(--ink);font-weight:600}
+th[scope=row]{width:9rem}
+.catalog{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:2.6rem}
+.topic{padding:1rem 0 .9rem;break-inside:avoid}
+.topic h3{border-bottom:1px solid var(--rule);padding-bottom:.4rem;font-size:1rem}
+.topic h3 span{margin-left:.65rem;color:var(--meta);font-size:.84rem;font-weight:400}
+.topic a{display:grid;grid-template-columns:2.1rem auto;gap:.6rem;align-items:baseline;padding:.38rem 0;font-size:.92rem;text-decoration:none;color:var(--copy);line-height:1.55}
+.topic a:hover .term,.topic a:focus-visible .term{text-decoration:underline}
+.num{font-weight:700;text-align:left}
+.group{margin-top:.45rem}
+.group h2{display:flex;gap:.75rem;align-items:baseline;flex-wrap:wrap}
+.group h2 small{font-size:.88rem;font-weight:400;color:var(--meta)}
+.group .heading{margin-bottom:0}
+article{display:grid;grid-template-columns:6.6rem minmax(0,1fr);gap:1.3rem;padding:1.8rem 0 1.85rem;border-bottom:1px solid var(--rule)}
+article:target{background:var(--selected);box-shadow:-.85rem 0 var(--selected),.85rem 0 var(--selected)}
+.tag{display:flex;flex-direction:column;line-height:1.6;gap:.14rem;color:var(--meta);font-size:.86rem}
+.tag a{font-size:1.04rem;font-weight:700;text-decoration:none}
+.tag a:hover{text-decoration:underline}
+article p{margin:.55rem 0}
+article dl{margin:.75rem 0 0;display:grid;grid-template-columns:3.4rem minmax(0,1fr);gap:.23rem 0}
+dt{font-weight:600;color:var(--ink)}
+dd{margin:0}
+.sources{display:flex;gap:.28rem .86rem;flex-wrap:wrap;line-height:1.55;margin-top:.9rem;align-items:baseline}
+.sources a{font-size:.82rem}
+.sources .source{font-family:var(--mono)}
+.sources .jump{margin-left:auto;color:var(--meta);white-space:nowrap}
+figure{margin:1rem 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink);background:var(--wash);font:.88rem/1.7 var(--mono);padding:.9rem 1.1rem}
+figcaption{font-size:.9rem;color:var(--meta)}
+footer{margin-block:3.2rem 2.4rem;border-top:2px solid var(--ink);padding-top:.8rem}
+@media(prefers-color-scheme:dark){
+  :root{--paper:#0d141d;--ink:#eff5fb;--copy:#d4dfe9;--meta:#a4b5c4;--rule:#384859;--blue:#82c6ff;--wash:#192633;--selected:#172f43;--p1:#ff958b;--p2:#f6c16a;--p3:#abc8e0}
+}
+@media(max-width:820px){
+  .decision-grid{display:block}
+  .totals{max-width:24rem}
+  .catalog{display:block}
+  nav .wrap{gap:1rem}
+  article{grid-template-columns:1fr;gap:.55rem}
+  .tag{flex-direction:row;align-items:baseline;gap:1rem;flex-wrap:wrap}
+  .topic{padding-block:.7rem}
+  .topic a{padding:.57rem 0}
+}
+@media(max-width:600px){
+  main,.wrap,footer{width:calc(100% - 2.1rem)}
+  body{font-size:15px;line-height:1.75}
+  header{padding:1rem 0}
+  h1{margin-top:1.15rem;font-size:1.7rem}
+  h2{font-size:1.28rem}
+  h3{font-size:1.08rem}
+  nav .wrap{gap:0;justify-content:space-between}
+  nav a{font-size:.85rem}
+  nav .home,nav .wide{display:none}
+  .callout{padding:.8rem .9rem}
+  .meta{gap:0 1rem}
+  section{padding-top:2rem}
+  article{padding-block:1.35rem}
+  article dl{grid-template-columns:2.8rem 1fr}
+  table,tbody,tr,th,td{display:block}
+  tr{border-bottom:1px solid var(--rule);padding:.56rem 0}
+  th[scope=row],td{border:0;padding:.08rem 0;width:100%}
+}
+@page{size:A4;margin:16mm}
+@media print{
+  :root{--paper:#fff;--ink:#111;--copy:#222;--meta:#434343;--rule:#bbb;--blue:#153d5d;--wash:#f5f5f5;--selected:#fff;--p1:#85231c;--p2:#6d4700;--p3:#384e63}
+  body{font-size:10pt;line-height:1.55} main,.wrap,footer{width:100%}nav,.jump,.home,.scale{display:none}
+  header{padding:0 0 .5rem} h1{margin-top:.6rem;font-size:21pt} h2{font-size:15pt} h3{font-size:12pt}
+  .lead{font-size:11pt} .meta,.note,.sources,.hint,table,footer,.tag,.topic a,.legend{font-size:9pt}
+  .sources .source,.sources a{font-size:8pt} .sources{margin-top:.5rem}
+  .catalog{display:block;columns:2;column-gap:1.7rem} .topic a{padding:.18rem 0}
+  article{display:block;padding:1rem 0;break-inside:avoid} article:target{box-shadow:none}
+  .tag{display:block;margin-bottom:.2rem}.tag>*{margin-right:.9rem}
+  article dl{gap:.12rem 0;margin:.4rem 0 0} article p{margin:.35rem 0}
+  section{padding-top:1.2rem} .group,.index{break-before:page} .heading,h3{break-after:avoid}
+  tr,figure,.callout{break-inside:avoid}a{text-decoration:none}footer{margin-block:1.2rem 0}
+}
+
+.refs{display:flex;flex-wrap:wrap;gap:.2rem .9rem;font-size:.82rem;margin-top:.32rem;line-height:1.54}
+.refs a,.ref{color:var(--meta);text-decoration-color:var(--rule)}
+.refs a:hover,.ref:hover{color:var(--blue)}
+.row+h3,table+h3,.callout+h3,section>h3{margin-top:1.55rem}
+h2 .mono{font-size:.9em;color:var(--blue)}
+nav .wrap{gap:1.32rem}
+.kicker{color:var(--blue);font-weight:600}
+.board{border-block:1px solid var(--rule);margin:1.2rem 0 .5rem}
+.board>div{display:grid;grid-template-columns:9rem 1fr;gap:.6rem;padding:.9rem 0;align-items:baseline}
+.board>div+div{border-top:1px solid var(--rule)}
+.board h3{font-size:1rem}
+.board p{margin:0}
+.lead{max-width:60em}
+#decision h2{font-size:clamp(1.22rem,2.6vw,1.55rem)}
+.heading h2{font-weight:650}
+.matrix th{width:auto}
+.matrix .label{width:23%}
+.matrix td{padding:.64rem .6rem .64rem 0}
+.matrix .numcol{width:4.6rem}
+.matrix tr:target{background:var(--selected)}
+.trace{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 2.25rem;margin-top:.65rem}
+.trace a{display:grid;grid-template-columns:2.65rem 1fr;align-items:baseline;gap:.3rem;padding:.6rem 0;border-bottom:1px solid var(--rule);line-height:1.6;font-size:.94rem;text-decoration:none;color:var(--copy)}
+.trace a:hover{text-decoration:underline}
+.triage{color:var(--meta);font-size:.86rem;display:block}
+article .tag a{font-size:.98rem}
+article .why{font-size:.92rem;color:var(--meta);margin:0 0 .68rem}
+article .why strong{color:var(--meta)}
+.tag .review-label{color:var(--blue);font-weight:600}
+#plan li{margin-bottom:.75rem}
+#scope{border-top:0}
+@media(max-width:840px){
+  nav .wrap{gap:1rem}nav .wide{display:none}.trace{display:block}
+}
+@media(max-width:600px){
+ nav .wrap{gap:.55rem} nav a{font-size:.84rem}
+ .board>div{display:block}.board h3{margin-bottom:.35rem}
+ .matrix .label,.matrix .numcol{width:auto}.matrix td{padding:.14rem 0}
+ .matrix thead{display:none}.triage{display:inline;margin-left:.65rem}
+  #site .matrix td:nth-of-type(1)::before{content:"声明摘要　";color:var(--meta)}
+  #site .matrix td:nth-of-type(2)::before{content:"正文重算　";color:var(--meta)}
+  #index .matrix td:nth-of-type(1)::before{content:"原判断 → 当前　";color:var(--meta)}
+ .refs{gap:.16rem .75rem}.trace a{font-size:.93rem}
+}
+@media print{
+ .board>div,.trace a{break-inside:avoid}.trace{display:block;columns:2}.refs{font-size:8pt}
+ .tag>*{margin-right:1rem}.why{font-size:9pt}.triage{font-size:8pt}
+ #index,#new,#plan{break-before:page} #index,#new{padding-top:0}
+ section{break-inside:auto}.heading,.tag{break-after:avoid}
+ .group{break-before:auto}article .why{margin:.3rem 0}.jump{display:none}
+}
+</style>
+</head>
+<body id="top">
+<header class="wrap">
+<p style="padding:1em;border:1px solid currentColor;border-radius:8px;line-height:1.7"><strong>历史审查 · 2026-12-18</strong>　结论和行号对应当时的源码。文件链接指向现有路径，私有参考资料仅保留名称。后续变更请查阅 <a href="HarnessGate-v0.8.0-Upgrade-Verification-2026-12-26.html">v0.8.0 验收记录</a> 和 <a href="../INDEX.md">现行文档</a>。</p>
+<div class="stamp"><strong>HarnessGate / Agate</strong><time datetime="2026-12-18">2026-12-18</time></div>
+<h1>HarnessGate 设计与实现复审</h1>
+<div class="meta"><span>第 2 版 · 北京时间 2026 年 12 月 18 日</span><span>基线 <code>main · 13f43a4</code></span><span>工作区 <code>0.7.1</code></span><span>含原有 10 个未提交修改</span></div>
+</header>
+<nav aria-label="报告目录"><div class="wrap">
+<a href="#decision">结论</a><a href="#site">现场</a><a href="#goals">目标<span class="wide">与模块</span></a><a class="wide" href="#hosts">宿主验收</a><a href="#new">新发现</a><a href="#index">原 30 项</a><a href="#plan">建议</a><a href="#scope" class="wide">依据</a><a href="#top" class="home">回页首</a>
+</div></nav>
+<main>
+<section id="decision" aria-labelledby="t-decision">
+<h2 id="t-decision">三条核心流程已有实现，当前仓库的规则与门禁仍存在版本差异</h2>
+<p class="lead">从首版到现在，Agate 一直要解决三个问题。换工具后，规则还能否一致执行？私有材料会不会进入团队仓库？提交或接力时，能否证明改动经过确认和验证？<b>建议暂缓合并当前 0.7.1 改动</b>，先修正新增测试调度和命令日志风险。已有仓库还需单独核对装配状态。</p>
+<div class="board">
+<div><h3>规则一致性</h3><p>五份本地规则入口有三种正文摘要。<code>AGENTS.md</code> 登记的摘要与内置模板相同，受管正文却有两处差异。<a href="#d01">查看正文核对</a></p></div>
+<div><h3>本机私有隔离</h3><p>18 个代表路径有 17 个被忽略，未匹配的是当前不存在的私有配置。已生效的本地隔离可以保留，存量项目还需要升级检查。<a href="#d07">查看隔离边界</a></p></div>
+<div><h3>授权与交付</h3><p>本仓已挂载的推送前脚本仍验证当前工作区。当前源码已支持逐提交快照，测试交接也已有摘要核验，但仍存在旧凭据被误标为已核验的路径。<a href="#d02">核对脚本</a>　<a href="#hg04">核对跳验</a></p></div>
+</div>
+<p class="note">复审保留原编号。原 30 项中，17 项维持判断、9 项收窄条件、1 项补充证据，另 3 项改列验收或策略边界。新增 12 个专题涵盖现场差异、实现风险和设计缺口，不与旧项相加计作漏洞数量。</p>
+<div class="refs"><a class="ref" href="../../README.md" target="_blank" rel="noopener noreferrer" title="README.md 第 13-25 行">README:13-25</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 5-17 行">设计:5-17</a> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:45-61</span> <span class="ref" title="当时的本地资料，未随文档分发">9 月架构论证:603-618</span></div>
+</section>
+<section id="site" aria-labelledby="t-site">
+<div class="heading row"><h2 id="t-site">本仓实际启用了什么</h2><span class="hint">2026-12-18 · Windows</span></div>
+<p>本轮以本机既有的 <code>agate 0.7.1</code> 做只读查询。所有脚本比较只读取文件，没有运行提交、推送、原生编辑或任务流转。</p><table aria-label="本仓只读证据"><tbody>
+<tr><th scope="row">宿主和装配目标</th><td><code>detect --json</code> 返回 Runner 为 Codex、Editor 未知、无冲突。默认初始化预演选择 Codex，因 <code>AGENTS.md</code> 已跟踪而停止，退出 1。该拦截符合保护设计。<div class="refs"><a class="ref" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 74-121 行">cmd/init.go:74-121</a> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:49-54</span></div></td></tr>
+<tr><th scope="row">同一机器的另一目标</th><td>显式预演 Cursor 返回 0。规则已相同，计划跳过。当前检测目标为 Codex，原生装配因证据不足跳过。双 Antigravity 目标单独预演返回 1，同一路径出现更新与冲突，详见 <a href="#hg09">09</a>。<div class="refs"><a class="ref" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 122-150 行">cmd/init.go:122-150</a> <a class="ref" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 544-590 行">pkg/adapter/native_plan.go:544-590</a></div></td></tr>
+<tr><th scope="row">提示编译与扫描</th><td>指定 <code>cmd/verify.go</code> 并排除脏文件后，得到 explicit、目标模块 cmd，1 段地图摘录包含该文件。根目录扫描识别 Go，子目录扫描未识别构建清单。explicit 说明目标明确，不代表已诊断根因。<div class="refs"><a class="ref" href="../../pkg/prompt/compiler.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/compiler.go 第 64-83 行">pkg/prompt/compiler.go:64-83</a> <a class="ref" href="../../pkg/prompt/compiler.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/compiler.go 第 470-478 行">pkg/prompt/compiler.go:470-478</a> <a class="ref" href="../../cmd/scan.go" target="_blank" rel="noopener noreferrer" title="cmd/scan.go 第 86-104 行">cmd/scan.go:86-104</a></div></td></tr>
+<tr><th scope="row">Git 门禁</th><td><code>hook status</code> 显示两个 Hook 已托管。Git 解析到 <code>.git/custom-hooks</code>。现用 pre-commit 第 7 行调用 <code>verify --staged</code>，pre-push 第 43 行只调用 <code>verify</code>。脚本 SHA-256 前缀分别为 <code>8db78c5dbbe2</code>、<code>bfc0b66220f3</code>。<div class="refs"><a class="ref" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 42 行">pkg/git/hook.go:42</a> <a class="ref" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 169-174 行">pkg/git/hook.go:169-174</a></div></td></tr>
+<tr><th scope="row">原生门禁</th><td>根目录下 Cursor、Codex 的配置文件已存在，命令显示“无 Agate 条目”。Cursor 文件实际有四条无管理标记的调用。切到 <code>cmd/</code> 后，同一状态命令显示两者未安装。此处确认文件和命令差异，未推定客户端加载结果。<div class="refs"><a class="ref" href="../../cmd/hook.go" target="_blank" rel="noopener noreferrer" title="cmd/hook.go 第 107-125 行">cmd/hook.go:107-125</a> <a class="ref" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 155-166 行">pkg/adapter/native_plan.go:155-166</a></div></td></tr>
+<tr><th scope="row">隔离状态</th><td>对当前默认清单每项选一个代表路径，17/18 匹配。按 Git 索引复查，这 18 个样例均未跟踪。抽样不能推出所有自定义入口均已隔离。<div class="refs"><a class="ref" href="../../pkg/git/exclude.go" target="_blank" rel="noopener noreferrer" title="pkg/git/exclude.go 第 16-35 行">pkg/git/exclude.go:16-35</a></div></td></tr>
+</tbody></table><h3>规则正文独立复算</h3>
+<p class="note">按全文入口的受管正文范围截取，换行规范为 LF，去除首尾空白后计算 SHA-256。下表展示前 12 位。没有向报告复制个人规约正文。此方法不适用于仅保存指针的入口。</p>
+<table class="matrix" aria-label="规约摘要复核">
+<thead><tr><th scope="col">入口</th><th scope="col">声明摘要</th><th scope="col">正文重算</th><th scope="col">核对结果</th></tr></thead>
+<tbody>
+<tr><th scope="row">内置 SKILL.md</th><td>来源文件</td><td><code>fde9eea676c6</code></td><td>有原生方案围栏和纯静态说明。</td></tr>
+<tr><th scope="row">AGENTS.md</th><td><code>fde9eea676c6</code></td><td><code>82f89b0597f2</code></td><td><strong class="p1">摘要与正文不符</strong>，HEAD 也有相同差异。</td></tr>
+<tr><th scope="row">个人全局规则</th><td>当前优先来源</td><td><code>5c95d6f28bbf</code></td><td>含诊断状态，缺少内置版的 agate-plan 和 --static-only 提示。</td></tr>
+<tr><th scope="row">.cursorrules</th><td><code>5c95d6f28bbf</code></td><td><code>5c95d6f28bbf</code></td><td>与当前个人来源相同。</td></tr>
+<tr><th scope="row">.gemini/GEMINI.md、CLAUDE.md、.windsurfrules</th><td><code>0918cfb363be</code></td><td><code>0918cfb363be</code></td><td>三份相同，均未出现“诊断状态”字样。</td></tr>
+</tbody></table>
+<p>允许个人规则优先、选择性更新、保留已跟踪文件，都会使不同入口暂时不同版。应优先修正“标签相同却不能证明正文相同”的诊断问题。强制覆盖所有入口会破坏已有的用户内容保护。</p><div class="refs"><a class="ref" href="../../pkg/adapter/adapter.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/adapter.go 第 211-228 行">pkg/adapter/adapter.go:211-228</a> <a class="ref" href="../../pkg/adapter/adapter.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/adapter.go 第 253-270 行">pkg/adapter/adapter.go:253-270</a> <a class="ref" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 399-401 行">pkg/adapter/plan.go:399-401</a> <a class="ref" href="../../AGENTS.md" target="_blank" rel="noopener noreferrer" title="AGENTS.md 第 7-8 行">AGENTS.md:7-8</a> <a class="ref" href="../../internal/templates/SKILL.md" target="_blank" rel="noopener noreferrer" title="internal/templates/SKILL.md 第 26-28 行">internal/templates/SKILL.md:26-28</a></div>
+</section>
+<section id="goals" aria-labelledby="t-goals">
+<div class="heading row"><h2 id="t-goals">设计目标与模块兑现情况</h2></div>
+<p>初始提交 <code>6ec4531</code>（2026-09-15）的 README 将重复维护规则、私有状态误提交和未经验证就交付列为三项动机。复审先看这些工程结果，再按后续契约判断各模块的职责。</p>
+<h3>四次影响结论的设计演进</h3><table aria-label="过程记录与取舍"><tbody>
+<tr><th scope="row">9 月至 10 月</th><td>首版的集中分发扩大为多工具并存。9 月论证明确区分入口、加载、执行和跨会话一致性。10 月增加开放档案和窗口视图。当前按“保留其他入口、仅过滤展示”验收，不要求文件树隐藏就能实现运行时隔离。<div class="refs"><span class="ref" title="当时的本地资料，未随文档分发">9 月架构论证:605-618</span> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:45-61</span> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:573-585</span></div></td></tr>
+<tr><th scope="row">11 月上旬</th><td>识别模块逐步区分编辑器、执行者和传输环境。Windows 进程链服务于宿主识别。识别出编辑器不等于已确定任务执行者，更不能单独证明用户同意写入或推送。<div class="refs"><span class="ref" title="当时的本地资料，未随文档分发">远程识别方案:133-154</span> <a class="ref" href="../archive/plans/2026-11-13-windows-host-auto-detection.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-13-windows-host-auto-detection.md 第 78-91 行">Windows 计划:78-91</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 133-137 行">规范:133-137</a></div></td></tr>
+<tr><th scope="row">11 月下旬</th><td>11 月 19 日方案列出 A–E 五个目标，随后出现 Cursor 和 Antigravity 局部实机记录。11 月 24 日提交 <code>c4da557</code> 收窄原生写前门禁。有效会话内，Shell 和普通 MCP 工具不做命令文本拦截，Git 推送另有独立门禁。<div class="refs"><a class="ref" href="../archive/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md 第 22-28 行">实施计划:22-28</a> <a class="ref" href="../archive/retrospectives/harnessgate-session-findings-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-session-findings-2026-11-19.md 第 134-142 行">会话实录:134-142</a> <a class="ref" href="../archive/retrospectives/harnessgate-session-findings-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-session-findings-2026-11-19.md 第 370-382 行">会话实录:370-382</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 118-125 行">技术契约:118-125</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 138-140 行">技术契约:138-140</a></div></td></tr>
+<tr><th scope="row">12 月至工作区</th><td>提交 <code>13f43a4</code> 引入文档静态快路径。未提交的 0.7.1 又加入配置命令、跨语言探测和无套件恢复例外。判断新版意图时优先参考同步更新的地图、技术契约和新测试，旧状态图需要随之修订。<div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 204-225 行">设计:204-225</a> <a class="ref" href="../../MAP.md" target="_blank" rel="noopener noreferrer" title="MAP.md 第 24-29 行">项目地图:24-29</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="ref" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1252-1256 行">cmd/fixes_test.go:1252-1256</a></div></td></tr>
+</tbody></table><h3>按用户任务核对现有能力</h3>
+<p class="note">以下结论分开说明代码能力与尚缺的验收证据。文件链接标注本次工作区行号，程序和文档可以直接交叉查阅。</p><table aria-label="目标对照当前模块"><tbody>
+<tr><th scope="row">规则交付<br><span class='triage'>init · adapter</span></th><td><strong>主体已实现，有一致性缺口。</strong> 全局优先、内置回退、三种渲染格式、受管块、跟踪保护和写前快照均在。主动保留未选择工具。来源摘要、实际正文与共享物理路径尚需分别处理。<a href="#d01"> D01</a> · <a href="#d09">D09</a> · <a href="#hg09">09</a><div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 159-163 行">设计:159-163</a> <a class="ref" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 78-115 行">pkg/adapter/plan.go:78-115</a> <a class="ref" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 159-225 行">pkg/adapter/plan.go:159-225</a></div></td></tr>
+<tr><th scope="row">扩展与配置<br><span class='triage'>profile · config</span></th><td><strong>声明式规则扩展已实现。</strong> 内置和自定义工具共用档案，支持三层来源。默认全局设置不隐式接管项目安全策略，四个指定字段限制本机放宽。<code>large_file_mb</code> 未纳入四项收紧规则，需要明确团队是否也要限制该阈值。新增内置档案存在迁移问题。<a href="#d08"> D08</a><div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 161 行">设计:161</a> <a class="ref" href="../../pkg/config/config.go" target="_blank" rel="noopener noreferrer" title="pkg/config/config.go 第 255-331 行">pkg/config/config.go:255-331</a> <a class="ref" href="../../pkg/agent/profile.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/profile.go 第 224-257 行">pkg/agent/profile.go:224-257</a></div></td></tr>
+<tr><th scope="row">宿主识别<br><span class='triage'>detect · agent</span></th><td><strong>识别和拒猜路径已接入。</strong> 优先显式目标、配置、可靠身份。未知时只列历史入口供选择。现场身份缺失时无法用 ID 验证旧信封与新终端是否相同，tmux 复挂和真实 SSH 还需边界验收。<div class="refs"><a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 39-45 行">整改方案:39-45</a> <span class="ref" title="当时的本地资料，未随文档分发">远程识别方案:247-263</span> <a class="ref" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 74-116 行">cmd/init.go:74-116</a> <a class="ref" href="../../pkg/agent/session.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/session.go 第 214-222 行">pkg/agent/session.go:214-222</a> <a class="ref" href="../../pkg/agent/context_test.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/context_test.go 第 164-181 行">pkg/agent/context_test.go:164-181</a></div></td></tr>
+<tr><th scope="row">双地图与指令<br><span class='triage'>scan · prompt</span></th><td><strong>定位与切片可用，事实强度需标注。</strong> 显式范围可以排除无关脏文件，任务与记忆按上下文引入。扫描按文件名推导技术栈，仅见 go.mod 就写入“Go 1.21+ / 单二进制 CLI”。应读取声明版本，把部署形态标成待确认。地图缺失与旧规则的处理见 <a href="#d06">D06</a>。<div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 331-340 行">规范:331-340</a> <a class="ref" href="../../pkg/prompt/compiler.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/compiler.go 第 127-173 行">pkg/prompt/compiler.go:127-173</a> <a class="ref" href="../../cmd/scan.go" target="_blank" rel="noopener noreferrer" title="cmd/scan.go 第 86-141 行">cmd/scan.go:86-141</a> <a class="ref" href="../../cmd/scan.go" target="_blank" rel="noopener noreferrer" title="cmd/scan.go 第 237-275 行">cmd/scan.go:237-275</a></div></td></tr>
+<tr><th scope="row">编辑前授权<br><span class='triage'>prompt · native</span></th><td><strong>关键逻辑已实现，验收按通道分层。</strong> 统一事件、轮次、已读回执、方案、确认和精确路径校验均有实现。重复和迟到事件、目录变化及未托管配置影响可信度。<a href="#hosts"> 详见宿主矩阵</a><div class="refs"><a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 199-204 行">整改方案:199-204</a> <a class="ref" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 255-268 行">pkg/prompt/native_workflow.go:255-268</a> <a class="ref" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 481-523 行">pkg/prompt/native_workflow.go:481-523</a></div></td></tr>
+<tr><th scope="row">本地隔离与视图<br><span class='triage'>isolate · workspace</span></th><td><strong>基本设计已兑现。</strong> Git 本地排除和编辑器窗口过滤各自独立，恢复检查管理标记、摘要和额外字段。默认列表不保证旧项目已升级，链接目录和无效 open 参数仍需防护。<a href="#d07"> D07</a> · <a href="#d12">D12</a><div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 62-70 行">规范:62-70</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 303-305 行">规范:303-305</a> <a class="ref" href="../../pkg/git/exclude.go" target="_blank" rel="noopener noreferrer" title="pkg/git/exclude.go 第 116-182 行">pkg/git/exclude.go:116-182</a> <a class="ref" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 146-208 行">pkg/workspace/workspace.go:146-208</a></div></td></tr>
+<tr><th scope="row">Git 本地门禁<br><span class='triage'>hook · git</span></th><td><strong>源码支持逐提交验证，现场版本落后。</strong> 新模板枚举推送范围，串联原有 Hook。当前项目只有旧模板的工作区验证。安装成功、路径实际生效、脚本符合当前版本要分开判定。<a href="#d02"> D02</a> · <a href="#hg16">16–18</a><div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 74-88 行">规范:74-88</a> <a class="ref" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 108-184 行">pkg/git/hook.go:108-184</a> <a class="ref" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 805-831 行">pkg/git/hook.go:805-831</a></div></td></tr>
+<tr><th scope="row">静态与动态验收<br><span class='triage'>guard · verify</span></th><td><strong>快照机制是优势，测试结果可信性仍需修正。</strong> 暂存区冻结基准树和索引树，提交模式解析固定对象。脚本优先，其次配置命令，最后选择框架候选。混合项目、Python 回退和 .NET 路径都可能使执行范围偏离预期。<a href="#policy"> 查看判定表</a><div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 240-249 行">设计:240-249</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 114-151 行">cmd/verify.go:114-151</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 742-865 行">cmd/verify.go:742-865</a> <a class="ref" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 1033-1057 行">pkg/guard/preflight.go:1033-1057</a></div></td></tr>
+<tr><th scope="row">接力与角色<br><span class='triage'>task · relay</span></th><td><strong>防冲突和复用检查已落地。</strong> 有预检、续租、OS 过渡锁、快照和报告摘要。角色卡写入当前工作区的固定位置，不能证明每个客户端都读到独立角色卡。旧凭据与实际产物的绑定范围仍有限。<a href="#d10"> D10</a> · <a href="#hg04">04</a><div class="refs"><span class="ref" title="当时的本地资料，未随文档分发">历次审查:431-443</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 143-144 行">技术契约:143-144</a> <a class="ref" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 445-516 行">pkg/relay/relay.go:445-516</a> <a class="ref" href="../../pkg/relay/lock.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/lock.go 第 178-202 行">pkg/relay/lock.go:178-202</a></div></td></tr>
+<tr><th scope="row">报告与远程验证<br><span class='triage'>export · view · ci</span></th><td><strong>报告和严格 CI 的入口已具备。</strong> 报告区分跳过和失败，支持脱敏与离线阅读。CI 指定严格检查并尝试保存报告。分支保护是否要求该检查、报告有无上传和远端是否绿灯，都需另取远端证据。<a href="#d11"> D11</a> · <a href="#hg03">03</a><div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 233-241 行">规范:233-241</a> <a class="ref" href="../../cmd/ci.go" target="_blank" rel="noopener noreferrer" title="cmd/ci.go 第 193-230 行">cmd/ci.go:193-230</a> <a class="ref" href="../../cmd/view.go" target="_blank" rel="noopener noreferrer" title="cmd/view.go 第 17-38 行">cmd/view.go:17-38</a> <a class="ref" href="../../.github/workflows/agate.yml" target="_blank" rel="noopener noreferrer" title=".github/workflows/agate.yml 第 12-39 行">.github/workflows/agate.yml:12-39</a></div></td></tr>
+<tr><th scope="row">运行与发布<br><span class='triage'>harness · scripts</span></th><td><strong>跨平台路径已提供，实物一致性待验。</strong> Go 单程序与内嵌模板便于分发。使用 Git、执行项目测试仍需相应外部工具。归档含四个平台架构组合，标签触发发布工作流。现有脚本无法单凭版本号保证本地包对应同一提交。<a href="#hg23"> 23</a> · <a href="#hg30">30</a><div class="refs"><a class="ref" href="../../internal/templates/embed.go" target="_blank" rel="noopener noreferrer" title="internal/templates/embed.go 第 5-24 行">internal/templates/embed.go:5-24</a> <a class="ref" href="../../scripts/archive.sh" target="_blank" rel="noopener noreferrer" title="scripts/archive.sh 第 13-24 行">scripts/archive.sh:13-24</a> <a class="ref" href="../../scripts/archive.ps1" target="_blank" rel="noopener noreferrer" title="scripts/archive.ps1 第 41-45 行">scripts/archive.ps1:41-45</a> <a class="ref" href="../../.github/workflows/release.yml" target="_blank" rel="noopener noreferrer" title=".github/workflows/release.yml 第 1-28 行">.github/workflows/release.yml:1-28</a></div></td></tr>
+</tbody></table><div class="callout"><strong>路线图仍有明确留白。</strong> <code>agate check --strict</code> 规则一致性校验在 Phase 3 尚未勾选，Jev 辅助判断列在 Phase 4。建议把已有的规约完整性检查排在增加语义辅助之前。解析、授权与最终验收继续由确定性规则承担。<div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 338-365 行">设计:338-365</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 277-285 行">规范:277-285</a></div></div>
+</section>
+<section id="hosts" aria-labelledby="t-hosts">
+<div class="heading row"><h2 id="t-hosts">宿主接入的四层证据</h2></div>
+<p>13 个内置工具涉及 12 个不同的规则路径。5 个宿主有原生事件映射，8 个扩展目标仍缺少经核对的原生协议。<strong>工具有档案、配置可写、客户端产生回调、真实写入被正确放行或拒绝</strong>，每一层需要单独举证。</p><table aria-label="四层验证"><tbody>
+<tr><th scope="row">Cursor</th><td>有规则和四个事件入口。当前实现对匹配到的可执行文件读取非空产品版本后可通过版本条件。非 Windows 的版本读取实现返回空。历史实录只支持 Windows Cursor 3.30.14 与当时专用 Hook 的验证结论，涵盖两轮读取、确认前拒绝、确认后越界拒绝和范围内写入。本仓现在的四条无标记调用还没有当期事件证据。<div class="refs"><a class="ref" href="../archive/retrospectives/harnessgate-session-findings-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-session-findings-2026-11-19.md 第 136-142 行">会话实录:136-142</a> <a class="ref" href="../../pkg/agent/native_runtime.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime.go 第 43-59 行">pkg/agent/native_runtime.go:43-59</a> <a class="ref" href="../../pkg/agent/native_runtime.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime.go 第 89-110 行">pkg/agent/native_runtime.go:89-110</a> <a class="ref" href="../../pkg/agent/native_runtime_other.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime_other.go 第 5-7 行">pkg/agent/native_runtime_other.go:5-7</a></div></td></tr>
+<tr><th scope="row">Antigravity IDE</th><td>有规则及事件适配。2026-11-24 的 Windows IDE 2.8.0 手工配置与候选程序记录，证明方案登记、确认后写入 sample.txt 和未确认时拒绝 other.txt。没有单独证明已批准同轮越界拒绝，Stop 也未测。当前没有登记自动装配版本。<div class="refs"><a class="ref" href="../archive/retrospectives/harnessgate-session-findings-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-session-findings-2026-11-19.md 第 370-382 行">会话实录:370-382</a> <a class="ref" href="../../pkg/prompt/antigravity_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/antigravity_hook.go 第 118-127 行">pkg/prompt/antigravity_hook.go:118-127</a> <a class="ref" href="../../pkg/agent/native_runtime.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime.go 第 43-59 行">pkg/agent/native_runtime.go:43-59</a></div></td></tr>
+<tr><th scope="row">Claude Code、Codex、Windsurf</th><td>三者有规则和原生事件适配，按版本登记的验收表为空。协议代码及测试样例可以复核，本轮缺少与 Cursor 同等的实机证据。Claude 的 NotebookEdit 应作为扩大覆盖范围的验收项。<div class="refs"><a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 295-299 行">整改方案:295-299</a> <a class="ref" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 68-88 行">pkg/adapter/native_plan.go:68-88</a> <a class="ref" href="../../pkg/agent/native_runtime.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime.go 第 43-59 行">pkg/agent/native_runtime.go:43-59</a></div></td></tr>
+<tr><th scope="row">其余 8 个目标</th><td>Copilot、Trae、OpenCode、Qwen Code、Cline、Kiro、Antigravity CLI、Gemini CLI 已提供档案。状态查询报告协议未核对。auto 在能力不足时跳过原生装配，require 会阻断。原生文件存在归属冲突时仍可能阻断整次初始化。<div class="refs"><a class="ref" href="../../pkg/agent/registry.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/registry.go 第 43-50 行">pkg/agent/registry.go:43-50</a> <a class="ref" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 544-590 行">pkg/adapter/native_plan.go:544-590</a> <a class="ref" href="../../pkg/adapter/native_plan_test.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan_test.go 第 202-219 行">pkg/adapter/native_plan_test.go:202-219</a> <a class="ref" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 179-190 行">cmd/init.go:179-190</a></div></td></tr>
+</tbody></table><p><strong>建议统一验收动作。</strong> 在明确客户端版本的平台上，记录用户提交、当前轮读取、方案登记、单独确认、确认轮读取、范围内修改、同轮越界拒绝和文件摘要。再检查未确认写入、乱序回调、重连、撤案以及回退。每次注明二进制摘要、载入方式和工具通道。</p><div class="refs"><a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 121-123 行">整改方案:121-123</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 310-314 行">整改方案:310-314</a></div>
+</section><section id="policy" aria-labelledby="t-policy">
+<div class="heading row"><h2 id="t-policy">“通过”究竟证明了什么</h2></div>
+<p>本仓的 <code>verify.cmd</code> 和 <code>verify.sh</code> 会在工具链可用时执行 Go 测试与构建，优先于框架自动探测。即使本仓自检成功，也不能据此验收没有自检脚本的 Python、Go 混合项目或 .NET 子项目。</p><table aria-label="验证策略"><tbody>
+<tr><th scope="row">动态检查实际通过</th><td>正常完成静态与动态检查，且 Git 差异正常时，可以形成完整 PASS。若差异采集报错，HTML 会标 FAIL。命令与凭据复用如何响应仍需统一，详见 <a href="#hg03">03</a>。<div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 236-240 行">规范:236-240</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 260-291 行">cmd/verify.go:260-291</a> <a class="ref" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 578-589 行">pkg/reporter/report.go:578-589</a></div></td></tr>
+<tr><th scope="row">纯文档或显式静态</th><td>非严格且符合条件时只做 Phase 0。命令成功表明静态检查完成，生成报告时应为 PARTIAL，原失败计数应保留。正式动态验收不能引用这个结果。HTML 不在自动文档后缀表中，本报告按规约显式选用静态检查。<div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 201 行">规范:201</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 350-360 行">cmd/verify.go:350-360</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 676-701 行">cmd/verify.go:676-701</a></div></td></tr>
+<tr><th scope="row">非严格且确无套件</th><td>工作区 0.7.1 的契约允许人工恢复时以静态结果解锁。新测试明确覆盖该选择。现有清零条件还覆盖只有一次失败且未请求恢复的普通运行。建议只在明确恢复或真实动态成功时清零，避免误判缺套件。<div class="refs"><a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 262-288 行">cmd/verify.go:262-288</a> <a class="ref" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1252-1256 行">cmd/fixes_test.go:1252-1256</a> <a class="ref" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1327-1344 行">cmd/fixes_test.go:1327-1344</a></div></td></tr>
+<tr><th scope="row">有入口但缺工具链</th><td>非严格模式可记录跳过，严格模式应拒绝。缺工具链、空暂存、跳过静态、仅做静态都不应单独解除两振熔断。保留这一区分，用含有失败用例的实际工程验证回退路径。<div class="refs"><a class="ref" href="../../MAP.md" target="_blank" rel="noopener noreferrer" title="MAP.md 第 27 行">项目地图:27</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 871-901 行">cmd/verify.go:871-901</a> <a class="ref" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 767-846 行">cmd/fixes_test.go:767-846</a> <a class="ref" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1386-1389 行">cmd/fixes_test.go:1386-1389</a></div></td></tr>
+<tr><th scope="row">跳过复验的任务</th><td>跳验、静态、已重验、已复用是四种不同终态。仅 ops 分支校验前序测试报告的摘要与元数据。非 ops 持有旧路径不足以说明已做过核验。<div class="refs"><a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 30 行">技术契约:30</a> <a class="ref" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 642-685 行">pkg/relay/relay.go:642-685</a> <a class="ref" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 1092-1097 行">pkg/relay/relay.go:1092-1097</a> <a class="ref" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 415-419 行">cmd/task.go:415-419</a></div></td></tr>
+</tbody></table><h3>哪些文档需要随实现修订</h3><table aria-label="文档差异"><tbody>
+<tr><th scope="row">目标选择</th><td>设计与旧规范把已有规则入口列为最后的装配依据。后续整改要求只作为手动建议，当前 init 符合较新的约定。保留保守选择逻辑，更新旧文档。<div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 161 行">设计:161</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 94 行">规范:94</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 39-45 行">整改方案:39-45</a> <a class="ref" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 96-116 行">cmd/init.go:96-116</a></div></td></tr>
+<tr><th scope="row">验证与熔断</th><td>旧状态图仍描述 npm 可选执行和 Maven 仅编译。当前命令与配置优先级已经变化。设计开篇写“同一错误”，实际只记连续失败次数，未比较故障指纹。旧规范对无套件恢复也没有例外。建议按上表统一，明确一次失败和两次失败的区别。<div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 17 行">设计:17</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 204-225 行">设计:204-225</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 288-292 行">设计:288-292</a> <a class="ref" href="../../README.md" target="_blank" rel="noopener noreferrer" title="README.md 第 265 行">README:265</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 202 行">规范:202</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1284-1303 行">cmd/verify.go:1284-1303</a> <a class="ref" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1338-1364 行">cmd/verify.go:1338-1364</a></div></td></tr>
+<tr><th scope="row">原生拒绝协议</th><td>业务拒绝可能按宿主协议用 JSON 表示，不能用进程非零一概判断。正常文件编辑被拒时，Cursor 等可返回 0 并携带 deny，Windsurf 用 stderr 与退出码 2。把业务拒绝、载荷异常和 CLI 用法错误分开。<div class="refs"><a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 212 行">规范:212</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 120-125 行">技术契约:120-125</a> <a class="ref" href="../../pkg/prompt/cursor_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/cursor_hook.go 第 136 行">pkg/prompt/cursor_hook.go:136</a> <a class="ref" href="../../pkg/prompt/claude_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/claude_hook.go 第 170 行">pkg/prompt/claude_hook.go:170</a> <a class="ref" href="../../pkg/prompt/windsurf_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/windsurf_hook.go 第 136 行">pkg/prompt/windsurf_hook.go:136</a></div></td></tr>
+<tr><th scope="row">角色示例</th><td>README 示例从 test 接棒直接变成 ops 完工，缺少测试交接和 ops 接棒。正常交接会释放租约，直接 done 还可能没有有效锁。建议展示 dev 交接、test 接棒并验收、test 交接、ops 接棒再归档的完整路径。<div class="refs"><a class="ref" href="../../README.md" target="_blank" rel="noopener noreferrer" title="README.md 第 343-350 行">README:343-350</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 251-254 行">规范:251-254</a> <a class="ref" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 198-230 行">pkg/relay/relay.go:198-230</a> <a class="ref" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 1012-1015 行">pkg/relay/relay.go:1012-1015</a> <a class="ref" href="../../cmd/task_test.go" target="_blank" rel="noopener noreferrer" title="cmd/task_test.go 第 339-367 行">cmd/task_test.go:339-367</a></div></td></tr>
+</tbody></table>
+</section>
+<section id="new" aria-labelledby="t-new">
+<div class="heading row"><h2 id="t-new">本轮新增的 12 个复审专题</h2></div>
+<p class="note">D01–D12 为设计与现场对照。P1 表示优先处理核心承诺与数据保护风险，P2 表示功能和适用条件需修正，P3 表示工程改进。“边界”表示应先明确支持范围。优先级由本次审查评估，未作漏洞分级。</p><div class="trace"><a href="#d01"><span class="num p1">D01</span><span>同一个来源摘要对应两份不同的受管正文</span></a>
+<a href="#d02"><span class="num p1">D02</span><span>本仓 pre-push 校验当前工作区，未按待推送提交逐个验证</span></a>
+<a href="#d03"><span class="num p2">D03</span><span>状态命令把未托管的 Cursor 调用显示为“无 Agate 条目”</span></a>
+<a href="#d04"><span class="num p1">D04</span><span>同命令的用户条目可能被接管，随后被回退删除</span></a>
+<a href="#d05"><span class="num p2">D05</span><span>同一工作树从子目录调用时，状态与会话索引可能分开</span></a>
+<a href="#d06"><span class="num p2">D06</span><span>通用门禁可以接受缺少 MAP.md 的仓库，提示编译却读不到地图</span></a>
+<a href="#d07"><span class="num p2">D07</span><span>默认清单包含私有配置，本仓现行排除规则未匹配它</span></a>
+<a href="#d08"><span class="num p2">D08</span><span>新增内置名称可能阻断旧自定义档案，公开示例仍使用冲突名称</span></a>
+<a href="#d09"><span class="num p2">D09</span><span>空文件与空白文件会产生不同的规约结果</span></a>
+<a href="#d10"><span class="num p3">D10</span><span>工作区和报告已绑定，外部验证策略与部署产物仍缺少对应关系</span></a>
+<a href="#d11"><span class="num p2">D11</span><span>验证历史提交时，报告中的技术契约可能来自当前工作区</span></a>
+<a href="#d12"><span class="num p2">D12</span><span>open 在拒绝不合法的单目标前可能已写入多个窗口文件</span></a></div><article id="d01" aria-labelledby="tt-d01">
+<div class="tag"><a href="#d01" class="level p1">D01 · P1</a><span>规约分发</span><span class="review-label">现场核对</span></div>
+<div><h3 id="tt-d01">同一个来源摘要对应两份不同的受管正文</h3>
+<p>本仓 <code>AGENTS.md</code> 的声明摘要与内置模板相同，正文重算值却不同，HEAD 中也一样。差异包含 C 级原生模式下的 <code>agate-plan</code> 声明、低风险实施的授权前提和接力适用范围。<code>managedDigest</code> 有标记就返回声明值，盘点不能证明正文完整。原生请求另有方案提示，不能由规则文本缺项推断所有编辑均失控。</p>
+<dl><dt>建议</dt><dd>把来源版本和渲染后正文完整性分开记录。全文入口重算受管正文，指针入口单独核对指针文本与目标版本。遇到手工差异展示对比，保留用户裁决权。</dd><dt>回归</dt><dd>同来源、正文被改、仅换行变化、合法指针和受管块外编辑分别测试。正文漂移必须可见，保留无关内容。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 15 行">设计:15</a> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:49-53</span> <span class="ref" title="当时的本地资料，未随文档分发">9 月架构论证:607-611</span> <a class="source" href="../../AGENTS.md" target="_blank" rel="noopener noreferrer" title="AGENTS.md 第 7-35 行">AGENTS.md:7-35</a> <a class="source" href="../../AGENTS.md" target="_blank" rel="noopener noreferrer" title="AGENTS.md 第 67-69 行">AGENTS.md:67-69</a> <a class="source" href="../../internal/templates/SKILL.md" target="_blank" rel="noopener noreferrer" title="internal/templates/SKILL.md 第 26-28 行">internal/templates/SKILL.md:26-28</a> <a class="source" href="../../internal/templates/SKILL.md" target="_blank" rel="noopener noreferrer" title="internal/templates/SKILL.md 第 60-63 行">internal/templates/SKILL.md:60-63</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 399-401 行">pkg/adapter/plan.go:399-401</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 545-566 行">pkg/adapter/plan.go:545-566</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 595-599 行">pkg/adapter/plan.go:595-599</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 17-18 行">pkg/prompt/native_workflow.go:17-18</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d02" aria-labelledby="tt-d02">
+<div class="tag"><a href="#d02" class="level p1">D02 · P1</a><span>Git 门禁</span><span class="review-label">现场核对</span></div>
+<div><h3 id="tt-d02">本仓 pre-push 校验当前工作区，未按待推送提交逐个验证</h3>
+<p><code>hook status</code> 显示已托管。当前生效目录的 <code>pre-push</code> 第 43 行调用普通 <code>agate verify</code>，没有当前模板的引用枚举和 <code>verify --commit</code>。旧脚本仍有自动化授权检查。工作区与待推送提交不一致时，本地通过结果不能证明那批提交均已验证。此处仅核对文件，没有执行推送。</p>
+<dl><dt>建议</dt><dd>给 Hook 记录模板版本或规范化指纹。状态命令分开显示归属与版本，升级前预览差异并保护用户逻辑。先确认本地自定义内容，再单独安排升级。</dd><dt>回归</dt><dd>在临时仓库保留旧模板、当前模板和用户自有脚本，检查状态能否区分。用本地模拟引用流核对中间提交失败能阻断，不连接远端。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 78-87 行">规范:78-87</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 29 行">技术契约:29</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 87-174 行">pkg/git/hook.go:87-174</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 223-227 行">pkg/git/hook.go:223-227</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 805-831 行">pkg/git/hook.go:805-831</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d03" aria-labelledby="tt-d03">
+<div class="tag"><a href="#d03" class="level p2">D03 · P2</a><span>原生 Hook</span><span class="review-label">现场核对</span></div>
+<div><h3 id="tt-d03">状态命令把未托管的 Cursor 调用显示为“无 Agate 条目”</h3>
+<p>本仓 Cursor 配置含四个匹配当前宿主和事件名的 Agate 调用，都没有 <code>agateManaged</code> 标记。状态命令只识别带标记且后缀匹配的条目。反过来，只要找到一条受管项就可显示已托管。两种提示都不能说明客户端是否完整加载、回调是否到达或写入是否受控。</p>
+<dl><dt>建议</dt><dd>显示“发现未托管调用”“已托管 n/4”“已观察事件”“指定版本与通道已验收”四类独立信息。陌生调用保持只读，不自动取得删除权。</dd><dt>回归</dt><dd>对无标记四项、单条受管、四条齐全、客户端未加载、缺写前事件分组测试。确认状态不会把配置数量当成运行结果。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 121-123 行">整改方案:121-123</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 310-314 行">整改方案:310-314</a> <a class="source" href="../../cmd/hook.go" target="_blank" rel="noopener noreferrer" title="cmd/hook.go 第 107-125 行">cmd/hook.go:107-125</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 155-166 行">pkg/adapter/native_plan.go:155-166</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 765-796 行">pkg/adapter/native_plan.go:765-796</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 819-831 行">pkg/adapter/native_plan.go:819-831</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d04" aria-labelledby="tt-d04">
+<div class="tag"><a href="#d04" class="level p1">D04 · P1</a><span>原生 Hook</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d04">同命令的用户条目可能被接管，随后被回退删除</h3>
+<p>普通事件列表的合并逻辑把命令字符串完全相同也视为可替换。无归属标记的条目可能被按新结构重建，仅保留 <code>failClosed</code> 等少数字段，其他用户字段丢失，新增标记又使后续回退把它删除。现场发现的未标记调用是否与计划命令逐字相同还需核对，未执行安装或回退。</p>
+<dl><dt>建议</dt><dd>区分命令相同与所有权明确。对来源不明项明确报告冲突，或在授权迁移时保留原条目、顺序和未知字段。回退仅移除本次创建且未被修改的内容。</dd><dt>回归</dt><dd>以带超时和自定义字段的同命令用户条目完成计划、安装、重装与回退，比较用户数据。未授权接管时整个过程不得改变该条目。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 310-314 行">整改方案:310-314</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 88 行">规范:88</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 151-166 行">pkg/adapter/native_plan.go:151-166</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 182-188 行">pkg/adapter/native_plan.go:182-188</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 239-255 行">pkg/adapter/native_plan.go:239-255</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 895-926 行">pkg/adapter/native_plan.go:895-926</a> <a class="source" href="../../pkg/adapter/native_plan_test.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan_test.go 第 96-165 行">pkg/adapter/native_plan_test.go:96-165</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d05" aria-labelledby="tt-d05">
+<div class="tag"><a href="#d05" class="level p2">D05 · P2</a><span>工作区定位</span><span class="review-label">部分实测</span></div>
+<div><h3 id="tt-d05">同一工作树从子目录调用时，状态与会话索引可能分开</h3>
+<p>在仓库根执行原生状态查询能看到既有配置，切到 <code>cmd/</code> 后同一命令转查子目录并显示未安装。<code>init</code> 解析物理仓库根，原生状态与回退使用启动目录。原生事件和诊断更新也直接使用当前目录，若宿主改变启动目录，同一会话可能被拆到不同快照或触发根冲突。后者未经客户端重放。</p>
+<dl><dt>建议</dt><dd>统一以物理工作树根为索引，保留调用目录用于解释相对文件路径。核验宿主声明且保持不同工作树隔离，回退前显示准确的目标文件。</dd><dt>回归</dt><dd>同仓根和子目录查询结果一致，同轮提交、回执、诊断可关联。两个共享 Git 公共目录的工作树必须互不继承授权。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 199-203 行">整改方案:199-203</a> <a class="source" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 51-62 行">cmd/init.go:51-62</a> <a class="source" href="../../cmd/hook.go" target="_blank" rel="noopener noreferrer" title="cmd/hook.go 第 107-111 行">cmd/hook.go:107-111</a> <a class="source" href="../../cmd/hook.go" target="_blank" rel="noopener noreferrer" title="cmd/hook.go 第 156-160 行">cmd/hook.go:156-160</a> <a class="source" href="../../cmd/prompt.go" target="_blank" rel="noopener noreferrer" title="cmd/prompt.go 第 69-77 行">cmd/prompt.go:69-77</a> <a class="source" href="../../cmd/prompt.go" target="_blank" rel="noopener noreferrer" title="cmd/prompt.go 第 100-110 行">cmd/prompt.go:100-110</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 204-210 行">pkg/prompt/native_workflow.go:204-210</a> <a class="source" href="../../pkg/prompt/native_store.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_store.go 第 59-70 行">pkg/prompt/native_store.go:59-70</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d06" aria-labelledby="tt-d06">
+<div class="tag"><a href="#d06" class="level p2">D06 · P2</a><span>双地图</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d06">通用门禁可以接受缺少 MAP.md 的仓库，提示编译却读不到地图</h3>
+<p>假设一个已迁移项目保留非空的 Codex 规则和技术契约，却删除了 <code>MAP.md</code>。两种通用审计都允许用非空 <code>AGENTS.md</code> 代替地图，<code>scan --write</code> 还可能向这个规则入口追加拓扑，提示编译则只读 <code>MAP.md</code>。本仓自检脚本另查地图存在性，这个反例主要影响没有同等自检的接入项目。</p>
+<dl><dt>建议</dt><dd>把明确的旧格式迁移与普通 Codex 入口区分开。审计、扫描与提示编译共用同一判断。未接入 Agate 的普通仓库继续保持兼容。</dd><dt>回归</dt><dd>覆盖未接入、真实旧地图、仅 Codex 规则、空地图及删除新地图五种状态。要求工作区和暂存区作相同判断，扫描不得误改纯规则文件。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 126-128 行">规范:126-128</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 927-950 行">pkg/guard/preflight.go:927-950</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 1268-1275 行">pkg/guard/preflight.go:1268-1275</a> <a class="source" href="../../cmd/scan.go" target="_blank" rel="noopener noreferrer" title="cmd/scan.go 第 221-230 行">cmd/scan.go:221-230</a> <a class="source" href="../../pkg/prompt/compiler.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/compiler.go 第 470-476 行">pkg/prompt/compiler.go:470-476</a> <a class="source" href="../../verify.sh" target="_blank" rel="noopener noreferrer" title="verify.sh 第 6-11 行">verify.sh:6-11</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d07" aria-labelledby="tt-d07">
+<div class="tag"><a href="#d07" class="level p2">D07 · P2</a><span>本地隔离</span><span class="review-label">现场核对</span></div>
+<div><h3 id="tt-d07">默认清单包含私有配置，本仓现行排除规则未匹配它</h3>
+<p>用 18 个代表路径执行 <code>git check-ignore --no-index</code>，17 个匹配，<code>.agate/config.local.toml</code> 未匹配。该文件在现场不存在，代表路径均未入索引，未发现私有配置已经泄露。源码默认清单已包含该路径。现象说明存量仓库的隔离状态与当前默认值不同，原因尚未确认。</p>
+<dl><dt>建议</dt><dd>提供纯预览的隔离差异清单，分别检查索引、文本规则与实际匹配结果。保留 Guard 的第二道拦截。审批后再修复仓库本机规则。</dd><dt>回归</dt><dd>用旧清单、已跟踪文件、反向排除和全新仓库对照。未跟踪且需隔离的路径均应有效匹配，共享配置仍可提交。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 62-70 行">规范:62-70</a> <a class="source" href="../../pkg/git/exclude.go" target="_blank" rel="noopener noreferrer" title="pkg/git/exclude.go 第 15-35 行">pkg/git/exclude.go:15-35</a> <a class="source" href="../../pkg/git/exclude.go" target="_blank" rel="noopener noreferrer" title="pkg/git/exclude.go 第 116-125 行">pkg/git/exclude.go:116-125</a> <a class="source" href="../../pkg/git/exclude.go" target="_blank" rel="noopener noreferrer" title="pkg/git/exclude.go 第 164-182 行">pkg/git/exclude.go:164-182</a> <a class="source" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 252-267 行">cmd/init.go:252-267</a> <a class="source" href="../../cmd/profile.go" target="_blank" rel="noopener noreferrer" title="cmd/profile.go 第 165-170 行">cmd/profile.go:165-170</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 392-397 行">pkg/guard/preflight.go:392-397</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d08" aria-labelledby="tt-d08">
+<div class="tag"><a href="#d08" class="level p2">D08 · P2</a><span>扩展档案</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d08">新增内置名称可能阻断旧自定义档案，公开示例仍使用冲突名称</h3>
+<p>Trae 和 Cline 已在内置列表，README 仍引导注册同名自定义档案。名称校验会拒绝。旧配置若保留这些名称，初始化在确定目标前就可能失败，即使只想初始化另一工具。禁止覆盖内置名有合理依据，缺的是旧配置迁移路径。</p>
+<dl><dt>建议</dt><dd>改用未占用的示例名。按配置层和来源列出冲突，提供比较、改名或迁移说明，避免静默删除原档案及别名。</dd><dt>回归</dt><dd>分别在个人、项目和本机配置放入历史同名档案。检查无写入冲突提示、迁移后保留字段和无关工具的正常初始化。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 321-323 行">整改方案:321-323</a> <a class="ref" href="../../README.md" target="_blank" rel="noopener noreferrer" title="README.md 第 142-146 行">README:142-146</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 128 行">规范:128</a> <a class="source" href="../../pkg/agent/registry.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/registry.go 第 43-50 行">pkg/agent/registry.go:43-50</a> <a class="source" href="../../pkg/agent/profile.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/profile.go 第 233-241 行">pkg/agent/profile.go:233-241</a> <a class="source" href="../../pkg/config/config.go" target="_blank" rel="noopener noreferrer" title="pkg/config/config.go 第 220-222 行">pkg/config/config.go:220-222</a> <a class="source" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 63-65 行">cmd/init.go:63-65</a> <a class="source" href="../../cmd/profile.go" target="_blank" rel="noopener noreferrer" title="cmd/profile.go 第 146-150 行">cmd/profile.go:146-150</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d09" aria-labelledby="tt-d09">
+<div class="tag"><a href="#d09" class="level p2">D09 · P2</a><span>规约分发</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d09">空文件与空白文件会产生不同的规约结果</h3>
+<p>全局入口只要可读即被选中。零字节时命令提示使用全局文件，构建计划却回退内置模板。仅含空白时长度非零，渲染再去空白，全文入口可能被替换为空正文。当前机器的全局规则非空，现场未触发此分支。</p>
+<dl><dt>建议</dt><dd>在选择来源时一次性决定空白处理规则。建议对显式存在却没有有效正文的文件停止分发，并报告原因，避免隐式清空。</dd><dt>回归</dt><dd>分别用不存在、零字节、仅换行、合法正文、不可读五种上游状态，核对预览来源、受管正文与摘要。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md 第 16-28 行">实施计划:16-28</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 6 行">技术契约:6</a> <a class="source" href="../../pkg/adapter/adapter.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/adapter.go 第 211-228 行">pkg/adapter/adapter.go:211-228</a> <a class="source" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 122-137 行">cmd/init.go:122-137</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 94-96 行">pkg/adapter/plan.go:94-96</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 484-493 行">pkg/adapter/plan.go:484-493</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d10" aria-labelledby="tt-d10">
+<div class="tag"><a href="#d10" class="level p3">D10 · 边界</a><span>接力物证</span><span class="review-label">目标差距</span></div>
+<div><h3 id="tt-d10">工作区和报告已绑定，外部验证策略与部署产物仍缺少对应关系</h3>
+<p>过程记录 U-10 把测试配置、工具版本及产物和部署对象的端到端绑定列为已实现。当前 ops 复用校验覆盖报告摘要、任务、角色、静动态结果与工作区。若生效的外部配置在仓库外改变，工作区摘要未必变化。已有凭据也没有独立的待发布产物标识。这限定了凭据能支持的结论。</p>
+<dl><dt>建议</dt><dd>先把有效验证策略的无敏感值摘要与工具版本加入凭据，变更后要求复验。只有引入发布验收目标时再记录产物摘要和部署对象。角色不能替代部署授权。</dd><dt>回归</dt><dd>保持仓库不变，仅更换有效自检策略，再更换构建产物。分别检查代码验收、策略复用和发布验收能否明确区分。</dd></dl>
+<div class="sources"><span>依据</span> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:449-459</span> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:510</span> <a class="source" href="../../pkg/config/config.go" target="_blank" rel="noopener noreferrer" title="pkg/config/config.go 第 105-132 行">pkg/config/config.go:105-132</a> <a class="source" href="../../pkg/config/config.go" target="_blank" rel="noopener noreferrer" title="pkg/config/config.go 第 278-290 行">pkg/config/config.go:278-290</a> <a class="source" href="../../pkg/relay/manifest.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/manifest.go 第 45-60 行">pkg/relay/manifest.go:45-60</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 277-354 行">pkg/relay/relay.go:277-354</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 642-685 行">pkg/relay/relay.go:642-685</a> <a class="source" href="../../internal/templates/review.html.tpl" target="_blank" rel="noopener noreferrer" title="internal/templates/review.html.tpl 第 6 行">internal/templates/review.html.tpl:6</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d11" aria-labelledby="tt-d11">
+<div class="tag"><a href="#d11" class="level p2">D11 · P2</a><span>报告来源</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d11">验证历史提交时，报告中的技术契约可能来自当前工作区</h3>
+<p>静态审计、测试与 Diff 已有冻结来源。报告生成仍从当前根目录读取 <code>contexts/context.md</code> 并标为架构技术契约基线。暂存区与工作区契约不同，或目标为旧提交时，读者可能误以为附录对应被测版本。该差异不能推出测试本身使用了错误代码。</p>
+<dl><dt>建议</dt><dd>契约按被测快照读取，或明确标为“生成报告时的工作区契约”。现场任务信息与被测提交内容分区展示。</dd><dt>回归</dt><dd>为历史提交、暂存树和当前工作区分别放置不同契约标记，核对三种模式中附录内容及标注来源。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 240-243 行">设计:240-243</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 114-150 行">cmd/verify.go:114-150</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 212-224 行">cmd/verify.go:212-224</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 394-442 行">pkg/reporter/report.go:394-442</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 490-499 行">pkg/reporter/report.go:490-499</a> <a class="source" href="../../internal/templates/review.html.tpl" target="_blank" rel="noopener noreferrer" title="internal/templates/review.html.tpl 第 481-487 行">internal/templates/review.html.tpl:481-487</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+<article id="d12" aria-labelledby="tt-d12">
+<div class="tag"><a href="#d12" class="level p2">D12 · P2</a><span>工作区视图</span><span class="review-label">静态分析</span></div>
+<div><h3 id="tt-d12">open 在拒绝不合法的单目标前可能已写入多个窗口文件</h3>
+<p><code>workspace open</code> 只检查参数个数。一个含逗号的参数可被规划器拆成多个目标，空白还可能展开为默认集合。只要第一项受支持，就可能先执行计划，再用原参数构造启动命令并报错。问题在于报错前已经发生非预期写入。</p>
+<dl><dt>建议</dt><dd>在生成计划前要求唯一且可打开的具体目标，单独保留 plan 和 apply 的批量语义。区分无效目标与客户端程序不可用。</dd><dt>回归</dt><dd>检查空白、all、两个有效目标拼接、CLI 工具和单一 GUI 宿主。无效参数不应创建目录或文件，合法目标只处理一个窗口。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 303-305 行">规范:303-305</a> <a class="source" href="../../cmd/workspace.go" target="_blank" rel="noopener noreferrer" title="cmd/workspace.go 第 222-260 行">cmd/workspace.go:222-260</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 211-245 行">pkg/workspace/workspace.go:211-245</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 337-375 行">pkg/workspace/workspace.go:337-375</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 465-491 行">pkg/workspace/workspace.go:465-491</a> <a class="jump" href="#new">回索引</a></div></div>
+</article>
+</section>
+<section id="index" aria-labelledby="t-index">
+<div class="heading row"><h2 id="t-index">原 30 项逐条复核</h2><span class="hint">点击条目定位原问题及其新依据</span></div>
+<p>保留上版编号和原链接。当前按判断归为 9 项 P1、16 项 P2、2 项 P3 和 3 项边界。第 08 项从 P1 调为 P2，另将第 15、21、25 项移出缺陷优先级。以下编号仅对应上一版，独立于 D 系列。</p><table class="matrix" aria-label="原编号与复核变化"><thead><tr><th scope="col">原编号</th><th scope="col">原判断 → 当前</th><th scope="col">主题与复审要点</th></tr></thead><tbody>
+<tr><th scope="row" class="numcol"><a href="#hg01">01</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg01">无 npm 测试脚本时，其他语言的测试可能被一起跳过</a><span class="triage">非严格无套件恢复是新增例外。误判有测试的仓库才是主要问题。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg02">02</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg02">pytest 不可用时，unittest 可能漏掉真正的失败用例</a><span class="triage">严格验收要求有效套件，成功启动替代运行器不足以证明收集到了目标用例。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg03">03</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">收窄</span></td><td><a href="#hg03">报告综合 FAIL 可能仍被当作可复用的测试凭据</a><span class="triage">HTML 判定本身正确。复用与综合结论矛盾，CI 退出策略还需明确。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg04">04</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">收窄</span></td><td><a href="#hg04">跳过验证时，旧路径就可能触发“已核验”提示</a><span class="triage">非 ops 跳验可以保留，提示“已核验”必须有事实依据。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg05">05</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg05">配置命令失败时，完整参数会出现在日志中</a><span class="triage">新增配置命令可能回显原始参数，终端和共享 HTML 需要分别处理。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg06">06</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg06">共享报告的 Diff 仍可能包含任务与长期记忆正文</a><span class="triage">共享模式还应覆盖已进版本历史的私有正文。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg07">07</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">收窄</span></td><td><a href="#hg07">Windows 替换失败后，固定备份名可能造成数据丢失</a><span class="triage">主临时文件已经唯一化，风险集中在 Windows 替换异常分支。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg08">08</a></th><td class="label">P1 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg08">父目录指向仓库外时，部分写入和清理可能越界</a><span class="triage">限定父目录为链接且目标满足相关条件。普通规则路径已有保护。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg09">09</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg09">两个 Antigravity 目标争用同一份规则文件</a><span class="triage">共享入口的预检查是过程方案的明确目标，双目标预演已复现。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg10">10</a></th><td class="label">P1 → <strong class="p1">P1</strong><span class="triage">保留</span></td><td><a href="#hg10">vendor 目录内的私有文件可能漏过强制拦截</a><span class="triage">目录性能优化不能排除已跟踪私有文件的路径校验。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg11">11</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg11">同一会话重新认领进行中的任务时可以换角色</a><span class="triage">状态表未允许进行中任务重新 claim，影响限于角色流程。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg12">12</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg12">迟到重投的旧确认可能授权新方案</a><span class="triage">相邻去重已实现，跨候选事件重投仍需防护。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg13">13</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg13">同轮回复逆序到达，旧方案可能覆盖新方案</a><span class="triage">只讨论有步数证据的同轮逆序，撤案要有明确事件。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg14">14</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg14">Claude 回复正文与轮次证据可能来自两条记录</a><span class="triage">直接接入的 Claude 协议路径，缺少当前实机回放。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg15">15</a></th><td class="label">P2 → <strong class="p3">边界</strong><span class="triage">待验收</span></td><td><a href="#hg15">Claude 的 NotebookEdit 没有进入结构化编辑检查</a><span class="triage">Claude 扩展工具未进入初期验收范围。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg16">16</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg16">交互式终端下，自动化识别漏掉 8 种内置宿主</a><span class="triage">限定特定终端与信号组合，后续提交验证仍存在。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg17">17</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg17">上游目录未变时，重装可能留下失效代理</a><span class="triage">切换目录已处理，同目录事件删除仍需对账。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg18">18</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg18">工作树覆盖配置时，安装可能报成功却未生效</a><span class="triage">仅在工作树级配置优先时出现，安装提示与独立状态查询分开判断。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg19">19</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg19">.NET 探测命中了子项目，执行时却丢失项目路径</a><span class="triage">新增 .NET 框架需要保留命中路径。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg20">20</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg20">早启动的成功验证可能清掉后来发生的两次失败</a><span class="triage">单次读写有锁，跨验证代次仍可能出现过期成功。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg21">21</a></th><td class="label">P2 → <strong class="p3">边界</strong><span class="triage">设计取舍</span></td><td><a href="#hg21">工作区快照会把持久化的构建产物变化也计入交接判断</a><span class="triage">快照有意覆盖依赖和未跟踪输入，需要界定非输入产物。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg22">22</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">补充</span></td><td><a href="#hg22">原生 Hook 的备份与实际写入缺少完整复核</a><span class="triage">备份覆盖与计划后索引变化要分别验证。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg23">23</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg23">本地构建的归档与随后打标的源码可能不一致</a><span class="triage">限定为本地归档与标签一致性，未断言远端发布错误。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg24">24</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg24">全量扫描遇到读取错误时可能静默漏检</a><span class="triage">读取失败时不能对未检查内容作完整合规结论。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg25">25</a></th><td class="label">P2 → <strong class="p3">边界</strong><span class="triage">策略建议</span></td><td><a href="#hg25">通用 .txt 文档白名单也能命中构建与依赖清单</a><span class="triage">代码遵守通用后缀白名单，需要评估白名单是否过宽。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg26">26</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">收窄</span></td><td><a href="#hg26">诊断五要素可能由确认提示和重复关键词凑齐</a><span class="triage">结构性检查不应让确认提示代填诊断证据。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg27">27</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg27">本地工具档案写入前，未确认 Git 隔离是否实际生效</a><span class="triage">写入排除文本和路径已被有效忽略是两个结论。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg28">28</a></th><td class="label">P2 → <strong class="p2">P2</strong><span class="triage">保留</span></td><td><a href="#hg28">Windows 构建校验使用共享的固定临时文件名</a><span class="triage">该问题只涉及 Windows 本地构建校验。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg29">29</a></th><td class="label">P3 → <strong class="p3">P3</strong><span class="triage">保留</span></td><td><a href="#hg29">日志只在最后截断，长时间运行会保留完整输出</a><span class="triage">资源消耗风险，未测出特定内存阈值。</span></td></tr>
+<tr><th scope="row" class="numcol"><a href="#hg30">30</a></th><td class="label">P3 → <strong class="p3">P3</strong><span class="triage">保留</span></td><td><a href="#hg30">macOS 升级脚本查找的文件名与归档产物不一致</a><span class="triage">只影响本地 macOS 同步。归档目标名称有直接证据。</span></td></tr></tbody></table>
+</section>
+<section id="p1" aria-labelledby="t-p1">
+<div class="heading row"><h2 id="t-p1">P1　核心验收与数据保护</h2><span class="hint">原审查 · 9 项</span></div>
+<article id="hg01" aria-labelledby="tt-hg01">
+<div class="tag"><a href="#hg01" class="level p1">01 · P1</a><span>验证</span><span class="review-label">保留</span><span>改动关联</span></div>
+<div><h3 id="tt-hg01">无 npm 测试脚本时，其他语言的测试可能被一起跳过</h3>
+<p class="why"><strong>复审判断</strong>　非严格无套件恢复是新增例外。误判有测试的仓库才是主要问题。</p><p>未选中优先级更高的自检入口时，<code>package.json</code> 解析失败或缺少 <code>scripts.test</code> 会让探测立即结束，排在后面的 Go、Rust 等入口没有机会被检查。严格模式可能误报缺套件。非严格模式下，新增的 <code>no_test_suite</code> 恢复分支还可能在显式恢复时清除两次失败记录。原有探测短路与本次恢复逻辑叠加，扩大了影响。本仓已有专用脚本，优先于框架探测。该反例指向采用自动探测的接入项目。</p>
+<dl><dt>建议</dt><dd>缺少 npm 测试脚本时继续探测。清单损坏、入口存在但工具链缺失、确无入口应返回不同结果。只有确认没有套件且符合恢复条件才放行。</dd><dt>回归</dt><dd>组合无测试脚本的前端清单与含故意失败用例的 Go 或 Rust 工程，覆盖严格、非严格和熔断恢复。后端失败必须可见，损坏清单不能当作无套件。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="source" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1252-1256 行">cmd/fixes_test.go:1252-1256</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1068-1088 行">cmd/verify.go:1068-1088</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1144-1152 行">cmd/verify.go:1144-1152</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 871-901 行">cmd/verify.go:871-901</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 262-288 行">cmd/verify.go:262-288</a> <a class="source" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1252 行">cmd/fixes_test.go:1252</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg02" aria-labelledby="tt-hg02">
+<div class="tag"><a href="#hg02" class="level p1">02 · P1</a><span>验证</span><span class="review-label">保留</span><span>本次改动</span></div>
+<div><h3 id="tt-hg02">pytest 不可用时，unittest 可能漏掉真正的失败用例</h3>
+<p class="why"><strong>复审判断</strong>　严格验收要求有效套件，成功启动替代运行器不足以证明收集到了目标用例。</p><p>仅凭 <code>tests/</code> 中的文件名就允许降级到 <code>unittest discover</code>。普通模块级 pytest 函数不会按 TestCase 被收集。以 CPython 3.11 为例，零用例也可能返回成功。混合套件还可能只运行通过的 TestCase。调度器仅看进程退出结果，严格模式也可能通过。现有测试只断言候选命令。</p>
+<dl><dt>建议</dt><dd>优先检查同一解释器能否运行 <code>python -m pytest</code>。仅在项目明确选择 unittest 时使用它，拒绝将零收集当作完整验收。</dd><dt>回归</dt><dd>覆盖只有模块级失败函数、pytest 与 TestCase 混用、只缺命令入口和完全缺少 pytest 四种情况。核对收集数、退出码及报告状态。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../MAP.md" target="_blank" rel="noopener noreferrer" title="MAP.md 第 26 行">项目地图:26</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 201 行">规范:201</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1093-1101 行">cmd/verify.go:1093-1101</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1153-1168 行">cmd/verify.go:1153-1168</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 850-865 行">cmd/verify.go:850-865</a> <a class="source" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1210-1216 行">cmd/fixes_test.go:1210-1216</a> <a href="https://github.com/python/cpython/blob/3.11/Lib/unittest/loader.py#L115-L125" target="_blank" rel="noopener noreferrer">CPython 3.11 加载规则</a> <a href="https://github.com/python/cpython/blob/3.11/Lib/unittest/main.py#L257" target="_blank" rel="noopener noreferrer">CPython 3.11 退出逻辑</a><a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg03" aria-labelledby="tt-hg03">
+<div class="tag"><a href="#hg03" class="level p1">03 · P1</a><span>报告</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg03">报告综合 FAIL 可能仍被当作可复用的测试凭据</h3>
+<p class="why"><strong>复审判断</strong>　HTML 判定本身正确。复用与综合结论矛盾，CI 退出策略还需明确。</p><p>Git 仓库内采集 Diff 失败时，报告层设置 <code>FAIL</code>，仍可成功写出诊断文件。<code>verify --report</code> 在生成前已打印通过，随后仅检查写入错误。CI 复用相同入口。若 test 正常交接且两项检查均通过，ops 校验的元数据中没有综合状态，任务、摘要与快照均匹配时，这份失败报告仍可能被复用。普通 CI 报告没有此角色绑定。</p>
+<dl><dt>建议</dt><dd>建议把综合状态加入复用条件，完整交付只接受 PASS。当前规范明确了 HTML 状态，未单独约定 Diff 失败时的进程退出码和熔断处理。建议 CI 把证据不完整单列为失败原因，独立保留测试结果。</dd><dt>回归</dt><dd>注入 Git 差异读取错误，确认报告为 FAIL、静动态通过事实可见、ops 不再复用。另按约定验证 CI 退出码和熔断计数，避免将采集错误伪装成测试失败。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 237-240 行">规范:237-240</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 285 行">设计:285</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 578-589 行">pkg/reporter/report.go:578-589</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 212-242 行">cmd/verify.go:212-242</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 276-291 行">cmd/verify.go:276-291</a> <a class="source" href="../../cmd/ci.go" target="_blank" rel="noopener noreferrer" title="cmd/ci.go 第 217-230 行">cmd/ci.go:217-230</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 894-914 行">pkg/relay/relay.go:894-914</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 642-685 行">pkg/relay/relay.go:642-685</a> <a class="source" href="../../internal/templates/review.html.tpl" target="_blank" rel="noopener noreferrer" title="internal/templates/review.html.tpl 第 6 行">internal/templates/review.html.tpl:6</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg04" aria-labelledby="tt-hg04">
+<div class="tag"><a href="#hg04" class="level p1">04 · P1</a><span>接力</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg04">跳过验证时，旧路径就可能触发“已核验”提示</h3>
+<p class="why"><strong>复审判断</strong>　非 ops 跳验可以保留，提示“已核验”必须有事实依据。</p><p><code>task done --skip-verify</code> 对非 ops 角色也按旧报告路径是否非空且非占位值设置 <code>reused</code>，但只有 ops 分支真正核验旧凭据。比如 test 接棒后保留历史路径，即便文件已失效，命令仍可能宣称复用了完整测试物证。允许应急跳验是已有功能，需修正的是归档时对验证程度的陈述。</p>
+<dl><dt>建议</dt><dd>把复用状态绑定到本次成功的凭据核验结果。允许跳验的角色若没有核验成功，统一标为 <code>skipped</code>，同步更新终端、看板与 HTML。</dd><dt>回归</dt><dd>让 dev、test、ops 分别持有有效、缺失、过期或仅静态的历史报告。逐项核对是否允许归档及三处显示结果。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 30 行">技术契约:30</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 254 行">规范:254</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 726-730 行">pkg/relay/relay.go:726-730</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 1092-1097 行">pkg/relay/relay.go:1092-1097</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 1181-1185 行">pkg/relay/relay.go:1181-1185</a> <a class="source" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 415-419 行">cmd/task.go:415-419</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg05" aria-labelledby="tt-hg05">
+<div class="tag"><a href="#hg05" class="level p1">05 · P1</a><span>报告</span><span class="review-label">保留</span><span>本次改动</span></div>
+<div><h3 id="tt-hg05">配置命令失败时，完整参数会出现在日志中</h3>
+<p class="why"><strong>复审判断</strong>　新增配置命令可能回显原始参数，终端和共享 HTML 需要分别处理。</p><p>配置的自检命令缺少工具链、调度失败或返回非零时，<code>rawCmd</code> 会进入提示、摘要或错误。即使子进程保持静默，参数中的私有值仍可能被终端或 CI 记录。后续 HTML 脱敏无法收回已输出的内容。本次未观察到真实凭据泄露。</p>
+<dl><dt>建议</dt><dd>默认仅展示命令序号、退出状态和经过清理的诊断。统一处理子进程输出、错误包装与报告，避免把完整命令作为错误上下文。</dd><dt>回归</dt><dd>用虚构标记作为命令参数，覆盖静默失败、缺工具链和普通输出。检查标准输出、标准错误、任务提示与共享 HTML 均不出现标记。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 285 行">设计:285</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 815-836 行">cmd/verify.go:815-836</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 248 行">cmd/verify.go:248</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1203-1204 行">cmd/verify.go:1203-1204</a> <a class="source" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 227-234 行">cmd/task.go:227-234</a> <a class="source" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 379-386 行">cmd/task.go:379-386</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg06" aria-labelledby="tt-hg06">
+<div class="tag"><a href="#hg06" class="level p1">06 · P1</a><span>报告</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg06">共享报告的 Diff 仍可能包含任务与长期记忆正文</h3>
+<p class="why"><strong>复审判断</strong>　共享模式还应覆盖已进版本历史的私有正文。</p><p>共享模式隐藏独立任务正文，但差异路径过滤没有完整涵盖 <code>TASK.md</code> 与 <code>MEMORY.md</code>。若曾经跟踪这些文件，增删或重命名的补丁仍可能包含普通私有文字。静态门禁失败时也可以生成报告，工作流会尝试上传已有产物。未检查远程产物。</p>
+<dl><dt>建议</dt><dd>让 Guard 与报告共用私有路径判定，兼顾旧路径、新路径和删除记录。先排除整段敏感补丁，再做内容脱敏。</dd><dt>回归</dt><dd>在两种共享报告来源中构造仅包含普通文字标记的新增、删除及双向改名。扫描最终 HTML，包括隐藏节点，确认不含正文标记。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 239 行">规范:239</a> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 16 行">设计:16</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 188-220 行">pkg/reporter/report.go:188-220</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 269 行">pkg/reporter/report.go:269</a> <a class="source" href="../../pkg/reporter/report.go" target="_blank" rel="noopener noreferrer" title="pkg/reporter/report.go 第 317-338 行">pkg/reporter/report.go:317-338</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 254 行">cmd/verify.go:254</a> <a class="source" href="../../.github/workflows/agate.yml" target="_blank" rel="noopener noreferrer" title=".github/workflows/agate.yml 第 33-39 行">.github/workflows/agate.yml:33-39</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg07" aria-labelledby="tt-hg07">
+<div class="tag"><a href="#hg07" class="level p1">07 · P1</a><span>文件</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg07">Windows 替换失败后，固定备份名可能造成数据丢失</h3>
+<p class="why"><strong>复审判断</strong>　主临时文件已经唯一化，风险集中在 Windows 替换异常分支。</p><p>首次重命名失败后，两处实现会先删除目标旁固定的 <code>.replacing</code> 文件，未验证归属。若移开旧文件后写入与恢复都失败，恢复错误也会被忽略。通用写入函数再次重试时，可能清掉仅存的原件备份。这里讨论 Windows 异常路径，未观测到文件丢失，也没有把以往一次写入报错归因为此。</p>
+<dl><dt>建议</dt><dd>统一使用具备原子替换语义的实现。必须备份时独占创建唯一文件，回滚失败保留原件，向调用方同时报告写入与恢复错误。</dd><dt>回归</dt><dd>在 Windows 临时目录覆盖目标被占用、预存同名用户文件、二次重命名失败、恢复失败和重试。逐一核对原件与旁文件的内容摘要。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 230-234 行">设计:230-234</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 360 行">整改方案:360</a> <a class="source" href="../../pkg/harness/fs.go" target="_blank" rel="noopener noreferrer" title="pkg/harness/fs.go 第 75-107 行">pkg/harness/fs.go:75-107</a> <a class="source" href="../../pkg/prompt/native_store.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_store.go 第 168-184 行">pkg/prompt/native_store.go:168-184</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg09" aria-labelledby="tt-hg09">
+<div class="tag"><a href="#hg09" class="level p1">09 · P1</a><span>初始化</span><span class="review-label">保留</span><span>预演复现</span></div>
+<div><h3 id="tt-hg09">两个 Antigravity 目标争用同一份规则文件</h3>
+<p class="why"><strong>复审判断</strong>　共享入口的预检查是过程方案的明确目标，双目标预演已复现。</p><p><code>antigravity</code> 和 <code>antigravity-cli</code> 共用 <code>.gemini/GEMINI.md</code>，规划却按工具去重。当前仓库只读预演已复现一个更新、一个冲突。对空目录的推断是两次创建均基于“不存在”的初始快照，第一项写入后第二项复核失败，可能留下部分初始化状态。未执行真实写入。技术契约没有承诺跨文件事务。可以在计划阶段确定的共享路径碰撞，仍应在首次写入前识别。</p>
+<dl><dt>建议</dt><dd>按规范化后的物理规则路径归并计划，使用共享管理标识并兼容已有标记。保留两个宿主各自的 Hook 装配过程与用户正文保护。</dd><dt>回归</dt><dd>覆盖空目录、任一旧标记、用户正文、重复执行和 <code>-t all</code>。共享路径只写一次，第二次执行无差异，预演应与实际结果一致。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 321-323 行">整改方案:321-323</a> <a class="source" href="../../pkg/agent/profile.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/profile.go 第 55 行">pkg/agent/profile.go:55</a> <a class="source" href="../../pkg/agent/profile.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/profile.go 第 143 行">pkg/agent/profile.go:143</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 104-115 行">pkg/adapter/plan.go:104-115</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 195-225 行">pkg/adapter/plan.go:195-225</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 473-474 行">pkg/adapter/plan.go:473-474</a> <a class="source" href="../../cmd/init.go" target="_blank" rel="noopener noreferrer" title="cmd/init.go 第 214-263 行">cmd/init.go:214-263</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg10" aria-labelledby="tt-hg10">
+<div class="tag"><a href="#hg10" class="level p1">10 · P1</a><span>审计</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg10">vendor 目录内的私有文件可能漏过强制拦截</h3>
+<p class="why"><strong>复审判断</strong>　目录性能优化不能排除已跟踪私有文件的路径校验。</p><p>全量私有文件检查会剪去 <code>vendor/</code>。暂存区审计对该目录先走专门分支并提前结束，后面的私有路径判定不会执行。专门检查主要处理依赖目录中的图片、工作流和文档，已跟踪的 <code>vendor/.../.env</code> 因而可能只触发普通提示，缺少私有文件级别的阻断。</p>
+<dl><dt>建议</dt><dd>先检查所有受版本控制的私有路径，再应用目录豁免。全量模式可从索引枚举受控路径，保留对大型依赖目录的源码扫描优化。</dd><dt>回归</dt><dd>用无真实秘密的空白私有文件检查工作区、暂存区和提交快照。验证普通依赖文件与合法环境模板不被连带阻断。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 44 行">技术契约:44</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 400-424 行">pkg/guard/preflight.go:400-424</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 463-469 行">pkg/guard/preflight.go:463-469</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 730-742 行">pkg/guard/preflight.go:730-742</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 1056-1095 行">pkg/guard/preflight.go:1056-1095</a> <a class="source" href="../../pkg/guard/preflight_test.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight_test.go 第 721 行">pkg/guard/preflight_test.go:721</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+</section>
+<section id="p2" aria-labelledby="t-p2">
+<div class="heading row"><h2 id="t-p2">P2　条件性风险与兼容性</h2><span class="hint">原审查 · 16 项</span></div>
+<article id="hg08" aria-labelledby="tt-hg08">
+<div class="tag"><a href="#hg08" class="level p2">08 · P2</a><span>文件</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg08">父目录指向仓库外时，部分写入和清理可能越界</h3>
+<p class="why"><strong>复审判断</strong>　限定父目录为链接且目标满足相关条件。普通规则路径已有保护。</p><p>视图恢复会验证托管标记和内容，但父目录若链接到另一仓库，符合校验的外部托管视图也可能被删除。原生 Hook 配置与地图扫描落盘也有只检查末级路径或缺少逐级复核的分支。普通用户文件仍有内容与归属检查。普通规则分发已做逐级检查，不能把该结论扩展到所有文件操作。</p>
+<dl><dt>建议</dt><dd>让写入与删除路径共用项目根目录的物理归属检查，复用规则分发中的逐级检查。在执行前复核祖先目录、链接目标和文件身份。</dd><dt>回归</dt><dd>在隔离目录中准备普通目录、符号链接、Windows 目录联接、断链和预检后替换目录的情形。断言外部文件内容与数量始终不变。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 303 行">规范:303</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 71 行">技术契约:71</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 384 行">pkg/workspace/workspace.go:384</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 407-424 行">pkg/workspace/workspace.go:407-424</a> <a class="source" href="../../pkg/workspace/workspace.go" target="_blank" rel="noopener noreferrer" title="pkg/workspace/workspace.go 第 442-453 行">pkg/workspace/workspace.go:442-453</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 598-601 行">pkg/adapter/native_plan.go:598-601</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 730-749 行">pkg/adapter/native_plan.go:730-749</a> <a class="source" href="../../cmd/scan.go" target="_blank" rel="noopener noreferrer" title="cmd/scan.go 第 283-291 行">cmd/scan.go:283-291</a> <a class="source" href="../../pkg/adapter/plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/plan.go 第 324 行">pkg/adapter/plan.go:324</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg11" aria-labelledby="tt-hg11">
+<div class="tag"><a href="#hg11" class="level p2">11 · P2</a><span>接力</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg11">同一会话重新认领进行中的任务时可以换角色</h3>
+<p class="why"><strong>复审判断</strong>　状态表未允许进行中任务重新 claim，影响限于角色流程。</p><p><code>claim</code> 只对 DONE 明确拒绝，交接目标校验限于交接就绪和阻塞状态。有效租约检查了任务、工具与会话，却允许原会话在重新认领时指定另一角色。ops 接棒后若改成 dev，后续跳验归档就不再走 ops 专属核验。该行为影响角色流程，不会自动授予任何外部部署权限。</p>
+<dl><dt>建议</dt><dd>把原角色续约与角色变更分开。续约保留角色及进行中状态，角色变更通过明确的交接或有审计记录的强制流程处理。</dd><dt>回归</dt><dd>检查接棒后同角色续约、同会话变更角色、不同会话认领和显式强制。未授权换角时看板、租约和角色卡均不得改变。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 251 行">规范:251</a> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:431-434</span> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 163-167 行">pkg/relay/relay.go:163-167</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 574-595 行">pkg/relay/relay.go:574-595</a> <a class="source" href="../../pkg/relay/lock.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/lock.go 第 178-202 行">pkg/relay/lock.go:178-202</a> <a class="source" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 251 行">docs/SPEC.md:251</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg12" aria-labelledby="tt-hg12">
+<div class="tag"><a href="#hg12" class="level p2">12 · P2</a><span>原生 Hook</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg12">迟到重投的旧确认可能授权新方案</h3>
+<p class="why"><strong>复审判断</strong>　相邻去重已实现，跨候选事件重投仍需防护。</p><p>连续收到同一确认时有去重保护。新指令清除旧确认标识后，若另一方案已满足读取和候选要求，宿主迟到重投的旧“执行”事件可能再次被消费。仍需受控会话和后续读取检查，风险在于批准的对象发生变化。</p>
+<dl><dt>建议</dt><dd>保留会话内已消费事件记录，将确认绑定到候选轮次、方案摘要和批准文件范围。无法关联的过期确认不产生新授权。</dd><dt>回归</dt><dd>按顺序模拟 A 方案确认、B 方案建立、A 确认重投、B 独立确认。只有最后一步可以批准 B，紧邻重复事件仍需保持幂等。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 199-203 行">整改方案:199-203</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 172-179 行">pkg/prompt/native_workflow.go:172-179</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 255-268 行">pkg/prompt/native_workflow.go:255-268</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 334-352 行">pkg/prompt/native_workflow.go:334-352</a> <a class="source" href="../../pkg/prompt/native_workflow_test.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow_test.go 第 601-609 行">pkg/prompt/native_workflow_test.go:601-609</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg13" aria-labelledby="tt-hg13">
+<div class="tag"><a href="#hg13" class="level p2">13 · P2</a><span>原生 Hook</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg13">同轮回复逆序到达，旧方案可能覆盖新方案</h3>
+<p class="why"><strong>复审判断</strong>　只讨论有步数证据的同轮逆序，撤案要有明确事件。</p><p>无明确轮次标识的分支比较了上轮步数下限，却没有要求回复步数高于本轮已接收的最大值。Antigravity 已限制单次 transcript 的读取上界，但若第 8 步先到、第 6 步后到且均高于下限，旧候选仍可能覆盖新候选。普通无正文通知不构成撤案证据。</p>
+<dl><dt>建议</dt><dd>按宿主可靠的事件序号维护单调顺序，重复事件幂等。区分缺正文的通知和明确撤回或取代原方案的回复。</dd><dt>回归</dt><dd>覆盖顺序到达、逆序、重复、无正文及明确撤案。核对最终候选的文件范围与轮次。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 199-203 行">整改方案:199-203</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 437-478 行">pkg/prompt/native_workflow.go:437-478</a> <a class="source" href="../../pkg/prompt/antigravity_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/antigravity_hook.go 第 118-127 行">pkg/prompt/antigravity_hook.go:118-127</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg14" aria-labelledby="tt-hg14">
+<div class="tag"><a href="#hg14" class="level p2">14 · P2</a><span>原生 Hook</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg14">Claude 回复正文与轮次证据可能来自两条记录</h3>
+<p class="why"><strong>复审判断</strong>　直接接入的 Claude 协议路径，缺少当前实机回放。</p><p>当停止事件载有旧回复且没有可用轮次标识，解析器可以保留载荷正文，同时从已经前进的 transcript 取得新用户输入和步数。若新轮已完成读取，旧方案可能以新轮的身份登记。影响直接接入的 Claude 事件。</p>
+<dl><dt>建议</dt><dd>让回复、关联用户输入和序号来自同一条可定位的对话记录。无法证明属于当前轮次时保留诊断日志，不接纳候选。</dd><dt>回归</dt><dd>分别模拟迟到正文配新对话记录、重复用户输入、缺失对话记录和正确关联事件。只允许最后一类建立候选。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 118 行">技术契约:118</a> <a class="source" href="../../pkg/prompt/claude_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/claude_hook.go 第 99-112 行">pkg/prompt/claude_hook.go:99-112</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 437-466 行">pkg/prompt/native_workflow.go:437-466</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg16" aria-labelledby="tt-hg16">
+<div class="tag"><a href="#hg16" class="level p2">16 · P2</a><span>Git Hook</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg16">交互式终端下，自动化识别漏掉 8 种内置宿主</h3>
+<p class="why"><strong>复审判断</strong>　限定特定终端与信号组合，后续提交验证仍存在。</p><p>注册表覆盖 13 个内置工具，推送前脚本只列出其中 5 种的专属变量。若仅有其余 8 种的专属信号，且标准输出或错误至少一端接入终端，又没有 CI、通用标识或会话证据，自动授权检查可能遗漏。两端均非交互时仍有保护，后续提交校验仍运行。缺少专属信号的工具包括 Copilot、Trae、OpenCode、Qwen Code、Cline、Kiro、Antigravity CLI 和 Gemini CLI。这里对照的是源码模板，本仓已安装脚本另见 D02。</p>
+<dl><dt>建议</dt><dd>让生成脚本从同一注册表读取宿主证据。分别验证环境识别、终端状态与提交校验，避免非交互条件掩盖识别缺口。</dd><dt>回归</dt><dd>在隔离的本地 Hook 夹具中覆盖 13 种宿主、无宿主、通用 CI 信号和终端组合。仅断言判别结果，无需真实推送。</dd></dl>
+<div class="sources"><span>依据</span> <span class="ref" title="当时的本地资料，未随文档分发">远程识别方案:162</span> <span class="ref" title="当时的本地资料，未随文档分发">远程识别方案:262</span> <a class="ref" href="../../MAP.md" target="_blank" rel="noopener noreferrer" title="MAP.md 第 91 行">项目地图:91</a> <a class="source" href="../../pkg/agent/registry.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/registry.go 第 37-50 行">pkg/agent/registry.go:37-50</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 60-85 行">pkg/git/hook.go:60-85</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 108-174 行">pkg/git/hook.go:108-174</a> <a class="source" href="../../pkg/git/hook_test.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook_test.go 第 317-331 行">pkg/git/hook_test.go:317-331</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg17" aria-labelledby="tt-hg17">
+<div class="tag"><a href="#hg17" class="level p2">17 · P2</a><span>Git Hook</span><span class="review-label">保留</span><span>改动关联</span></div>
+<div><h3 id="tt-hg17">上游目录未变时，重装可能留下失效代理</h3>
+<p class="why"><strong>复审判断</strong>　切换目录已处理，同目录事件删除仍需对账。</p><p>本次调整处理了上游目录切换。同一目录中移除 <code>commit-msg</code> 等事件后，重装仍把现有代理和新列表合并，旧代理会直接执行已消失的目标，可能使提交失败。<code>pre-commit</code> 和 <code>pre-push</code> 自带运行前检查，不属于此例。</p>
+<dl><dt>建议</dt><dd>每次按当前有效且可执行的上游文件集合对账，只清理确认由本工具管理且未被用户修改的多余代理。</dd><dt>回归</dt><dd>覆盖同目录删除事件、变为不可执行、换目录、用户改动代理、重新安装和卸载。验证用户自有 Hook 保持不变。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 81-83 行">规范:81-83</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 408-438 行">pkg/git/hook.go:408-438</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 566-593 行">pkg/git/hook.go:566-593</a> <a class="source" href="../../pkg/git/fixes_test.go" target="_blank" rel="noopener noreferrer" title="pkg/git/fixes_test.go 第 760-847 行">pkg/git/fixes_test.go:760-847</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg18" aria-labelledby="tt-hg18">
+<div class="tag"><a href="#hg18" class="level p2">18 · P2</a><span>Git Hook</span><span class="review-label">保留</span><span>改动关联</span></div>
+<div><h3 id="tt-hg18">工作树覆盖配置时，安装可能报成功却未生效</h3>
+<p class="why"><strong>复审判断</strong>　仅在工作树级配置优先时出现，安装提示与独立状态查询分开判断。</p><p>启用 <code>extensions.worktreeConfig</code> 且工作树级 <code>core.hooksPath</code> 指向其他物理目录时，安装只写仓库级配置，未回读实际路径就返回成功。<code>hook status</code> 会另查实际生效目录，故安装提示可能与查询结果不一致。</p>
+<dl><dt>建议</dt><dd>安装预检识别更高优先级配置。写入后回读当前工作树实际生效的路径，确认一致才报告成功，冲突时保留用户配置。</dd><dt>回归</dt><dd>对比普通仓库、关联工作树、工作树级覆盖和等价路径。安装结果应与实际路径及状态命令一致。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 87 行">规范:87</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 484-512 行">pkg/git/hook.go:484-512</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 633-647 行">pkg/git/hook.go:633-647</a> <a class="source" href="../../pkg/git/hook.go" target="_blank" rel="noopener noreferrer" title="pkg/git/hook.go 第 805-831 行">pkg/git/hook.go:805-831</a> <a class="source" href="../../cmd/hook.go" target="_blank" rel="noopener noreferrer" title="cmd/hook.go 第 34-39 行">cmd/hook.go:34-39</a> <a class="source" href="../../pkg/git/fixes_test.go" target="_blank" rel="noopener noreferrer" title="pkg/git/fixes_test.go 第 428-462 行">pkg/git/fixes_test.go:428-462</a> <a href="https://git-scm.com/docs/git-config#FILES" target="_blank" rel="noopener noreferrer">Git 配置层级</a><a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg19" aria-labelledby="tt-hg19">
+<div class="tag"><a href="#hg19" class="level p2">19 · P2</a><span>验证</span><span class="review-label">保留</span><span>本次改动</span></div>
+<div><h3 id="tt-hg19">.NET 探测命中了子项目，执行时却丢失项目路径</h3>
+<p class="why"><strong>复审判断</strong>　新增 .NET 框架需要保留命中路径。</p><p>探测能在一层子目录中找到测试项目，却只返回布尔值。实际在仓库根目录运行无参数的 <code>dotnet test</code>。根目录无解决方案或项目时可能直接失败，有其他工程时也无法保证选中刚才识别的测试项目。现有测试只检查候选名称和程序名。</p>
+<dl><dt>建议</dt><dd>返回识别到的项目路径或包含它的解决方案。多个项目应使用确定的选择规则，必要时逐一执行并汇总失败。</dd><dt>回归</dt><dd>构造只有子目录项目、多个子项目、根项目无关和含空格的目录。核对实际进程参数与失败用例是否执行。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 987-1038 行">cmd/verify.go:987-1038</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1103-1104 行">cmd/verify.go:1103-1104</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1197-1201 行">cmd/verify.go:1197-1201</a> <a class="source" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 1218-1224 行">cmd/fixes_test.go:1218-1224</a> <a href="https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test-vstest#arguments" target="_blank" rel="noopener noreferrer">Microsoft 对测试目标参数的说明</a><a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg20" aria-labelledby="tt-hg20">
+<div class="tag"><a href="#hg20" class="level p2">20 · P2</a><span>验证</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg20">早启动的成功验证可能清掉后来发生的两次失败</h3>
+<p class="why"><strong>复审判断</strong>　单次读写有锁，跨验证代次仍可能出现过期成功。</p><p>计数读取、增加与删除各自持锁，耗时测试期间并不持有同一份状态。一个慢任务先读到未熔断，两个并发失败随后写入计数 2，慢任务再成功并删除计数。整个过程不需要显式恢复。现有并发递增测试没有覆盖这种交错。</p>
+<dl><dt>建议</dt><dd>记录验证开始时的状态代次，结束时在同一临界区复核。若已有更新的失败记录，过期成功结果不得清除它们。</dd><dt>回归</dt><dd>用同步屏障固定一个慢成功与两个新失败的完成顺序，覆盖多进程及正常人工恢复。避免依赖睡眠时间判断。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 288-292 行">设计:288-292</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 183-192 行">cmd/verify.go:183-192</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 288-290 行">cmd/verify.go:288-290</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1304-1346 行">cmd/verify.go:1304-1346</a> <a class="source" href="../../cmd/fixes_test.go" target="_blank" rel="noopener noreferrer" title="cmd/fixes_test.go 第 585 行">cmd/fixes_test.go:585</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg22" aria-labelledby="tt-hg22">
+<div class="tag"><a href="#hg22" class="level p2">22 · P2</a><span>初始化</span><span class="review-label">补充</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg22">原生 Hook 的备份与实际写入缺少完整复核</h3>
+<p class="why"><strong>复审判断</strong>　备份覆盖与计划后索引变化要分别验证。</p><p>现有配置的摘要会在写入前复核，但备份位置固定为 <code>.agate-backup</code>，执行时没有同等的归属与内容检查。再次执行写入计划可能将原始备份替换成已经装配过的版本，也可能覆盖用户同名文件。原生计划在执行前只比较内容摘要，未重新确认索引跟踪状态。内容不变但计划后加入索引的文件仍可能写入。回退按标记删条目，不能由备份覆盖推出回退必然失败。</p>
+<dl><dt>建议</dt><dd>执行前再次核验存在性、内容、Git 归属和授权。无变化跳过写入。备份独占创建，保留用户已有文件与首次可回滚版本。</dd><dt>回归</dt><dd>预演后仅改变索引归属或新建空文件，检查写入能否停止。另比对重复安装前后的原始备份摘要。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 310-314 行">整改方案:310-314</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 644-649 行">pkg/adapter/native_plan.go:644-649</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 687-713 行">pkg/adapter/native_plan.go:687-713</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 725-749 行">pkg/adapter/native_plan.go:725-749</a> <a class="source" href="../../pkg/adapter/native_plan.go" target="_blank" rel="noopener noreferrer" title="pkg/adapter/native_plan.go 第 902-926 行">pkg/adapter/native_plan.go:902-926</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg23" aria-labelledby="tt-hg23">
+<div class="tag"><a href="#hg23" class="level p2">23 · P2</a><span>发布</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg23">本地构建的归档与随后打标的源码可能不一致</h3>
+<p class="why"><strong>复审判断</strong>　限定为本地归档与标签一致性，未断言远端发布错误。</p><p>发布前只检查了暂存区。仍有未暂存或未跟踪构建输入时，脚本先从工作区归档，随后只显式暂存 <code>cmd/root.go</code> 再提交、打标。其他本地改动可能进入二进制却不在标签里，版本文件原有修改也可能被带入。未执行发布，不能据此判断线上产物。</p>
+<dl><dt>建议</dt><dd>修改版本前验证构建输入干净，确认预期差异后从锁定的同一提交构建。随产物保存提交标识和校验值。</dd><dt>回归</dt><dd>在隔离仓库模拟未暂存源码、未跟踪源码、版本文件已有编辑和干净仓库，使用本地替身核对构建输入与拟打标提交，禁止测试访问远程。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 355-359 行">设计:355-359</a> <a class="source" href="../../scripts/bump.sh" target="_blank" rel="noopener noreferrer" title="scripts/bump.sh 第 61-76 行">scripts/bump.sh:61-76</a> <a class="source" href="../../scripts/bump.sh" target="_blank" rel="noopener noreferrer" title="scripts/bump.sh 第 90-118 行">scripts/bump.sh:90-118</a> <a class="source" href="../../scripts/bump.ps1" target="_blank" rel="noopener noreferrer" title="scripts/bump.ps1 第 72-89 行">scripts/bump.ps1:72-89</a> <a class="source" href="../../scripts/bump.ps1" target="_blank" rel="noopener noreferrer" title="scripts/bump.ps1 第 103-122 行">scripts/bump.ps1:103-122</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg24" aria-labelledby="tt-hg24">
+<div class="tag"><a href="#hg24" class="level p2">24 · P2</a><span>审计</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg24">全量扫描遇到读取错误时可能静默漏检</h3>
+<p class="why"><strong>复审判断</strong>　读取失败时不能对未检查内容作完整合规结论。</p><p>多处遍历回调在收到错误时直接继续。绝对路径与代码检查忽略打开失败，扫描循环结束后也没有检查 <code>Scanner.Err()</code>。若文件不可读或行长超限，部分内容没有被检查，结果中仍可能没有阻断记录。</p>
+<dl><dt>建议</dt><dd>收集路径与错误类别，明确区分规则豁免和检查不完整。必检文件读取失败时阻断严格验收，在普通模式中至少标明覆盖缺口。</dd><dt>回归</dt><dd>注入目录访问失败、文件读取失败、超长行和读取中断。复核错误定位和报告状态，避免把未扫描当作通过。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 204-211 行">设计:204-211</a> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 44 行">技术契约:44</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 416-424 行">pkg/guard/preflight.go:416-424</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 662-726 行">pkg/guard/preflight.go:662-726</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 834-922 行">pkg/guard/preflight.go:834-922</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 1322 行">pkg/guard/preflight.go:1322</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg26" aria-labelledby="tt-hg26">
+<div class="tag"><a href="#hg26" class="level p2">26 · P2</a><span>原生 Hook</span><span class="review-label">收窄</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg26">诊断五要素可能由确认提示和重复关键词凑齐</h3>
+<p class="why"><strong>复审判断</strong>　结构性检查不应让确认提示代填诊断证据。</p><p>声明 <code>confirmed</code> 后，校验器对整条回复做子串匹配。确认提示中的“执行”含有“行”，可以误算为位置证据。“待验证”又同时命中不确定项和方案依据。缺少真实证据的短句可能通过形式检查。目标是保证五项各有实质内容，程序无法仅靠字段格式证明根因正确。</p>
+<dl><dt>建议</dt><dd>先分离诊断正文、方案区块和确认提示。逐项检查有内容的诊断字段，要求可定位的证据和明确依据，避免一段文字重复计数。</dd><dt>回归</dt><dd>加入只有假设、仅有空标题、确认提示含关键词和完整诊断的对照用例。假设不能被登记为已确认根因。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/2026-11-13-windows-host-auto-detection.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-13-windows-host-auto-detection.md 第 484-500 行">Windows 计划:484-500</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 36-53 行">pkg/prompt/native_workflow.go:36-53</a> <a class="source" href="../../pkg/prompt/workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/workflow.go 第 172-208 行">pkg/prompt/workflow.go:172-208</a> <a class="source" href="../../pkg/prompt/workflow_test.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/workflow_test.go 第 72-76 行">pkg/prompt/workflow_test.go:72-76</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg27" aria-labelledby="tt-hg27">
+<div class="tag"><a href="#hg27" class="level p2">27 · P2</a><span>初始化</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg27">本地工具档案写入前，未确认 Git 隔离是否实际生效</h3>
+<p class="why"><strong>复审判断</strong>　写入排除文本和路径已被有效忽略是两个结论。</p><p><code>profile add --local</code> 先写本地排除规则，随后更新配置。若目标早已被跟踪，或者有效规则重新纳入该路径，文件仍可能出现在变更列表。后续 Guard 有独立拦截，风险在于本地写入时的隔离承诺。</p>
+<dl><dt>建议</dt><dd>写入前核对索引与最终忽略结果。已跟踪或隔离未生效时明确停止，保留原配置，避免自动改变用户索引。</dd><dt>回归</dt><dd>覆盖已跟踪、反向忽略规则、普通未跟踪和非 Git 目录。检查配置与索引是否符合预期。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 62-70 行">规范:62-70</a> <a class="source" href="../../cmd/profile.go" target="_blank" rel="noopener noreferrer" title="cmd/profile.go 第 152-173 行">cmd/profile.go:152-173</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 394 行">pkg/guard/preflight.go:394</a> <a class="source" href="../../pkg/guard/preflight.go" target="_blank" rel="noopener noreferrer" title="pkg/guard/preflight.go 第 1094 行">pkg/guard/preflight.go:1094</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg28" aria-labelledby="tt-hg28">
+<div class="tag"><a href="#hg28" class="level p2">28 · P2</a><span>文件</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg28">Windows 构建校验使用共享的固定临时文件名</h3>
+<p class="why"><strong>复审判断</strong>　该问题只涉及 Windows 本地构建校验。</p><p>主程序校验把构建结果写到临时目录中的 <code>agate_verify_test.exe</code>，随后按同一路径删除。并发验证共享该文件，预先存在的同名文件也可能被覆盖并清除。</p>
+<dl><dt>建议</dt><dd>为每次校验分配独占的临时目录或使用平台支持的空输出，仅清理本次创建的文件，在失败时也处理残留。</dd><dt>回归</dt><dd>并行运行两个隔离验证，预置同名哨兵文件，再模拟构建失败。确认原文件摘要不变，两个进程互不影响。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 247-249 行">设计:247-249</a> <a class="source" href="../../verify.cmd" target="_blank" rel="noopener noreferrer" title="verify.cmd 第 54-60 行">verify.cmd:54-60</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+</section>
+<section id="p3" aria-labelledby="t-p3">
+<div class="heading row"><h2 id="t-p3">P3　资源和维护改进</h2><span class="hint">原审查 · 2 项</span></div>
+<article id="hg29" aria-labelledby="tt-hg29">
+<div class="tag"><a href="#hg29" class="level p3">29 · P3</a><span>验证</span><span class="review-label">保留</span><span>改动关联</span></div>
+<div><h3 id="tt-hg29">日志只在最后截断，长时间运行会保留完整输出</h3>
+<p class="why"><strong>复审判断</strong>　资源消耗风险，未测出特定内存阈值。</p><p>子进程的标准输出和错误输出同时写入缓冲区，命令执行完才裁剪尾部。多命令配置还会把各次结果拼接，峰值内存随日志量增长。此处是资源风险，未实测峰值或发生内存耗尽。</p>
+<dl><dt>建议</dt><dd>改用按字节和行数双重限制的尾部缓冲区。工具链缺失标识等必要判定独立流式提取，避免被日志截断影响。</dd><dt>回归</dt><dd>输入长单行、多命令连续输出和两路并发日志。核对峰值上限、尾行顺序、截断提示与跳过标识。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 235-239 行">规范:235-239</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 43-57 行">cmd/verify.go:43-57</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 796-806 行">cmd/verify.go:796-806</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 1183-1207 行">cmd/verify.go:1183-1207</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg30" aria-labelledby="tt-hg30">
+<div class="tag"><a href="#hg30" class="level p3">30 · P3</a><span>发布</span><span class="review-label">保留</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg30">macOS 升级脚本查找的文件名与归档产物不一致</h3>
+<p class="why"><strong>复审判断</strong>　只影响本地 macOS 同步。归档目标名称有直接证据。</p><p>归档脚本生成 <code>agate_amd64</code> 与 <code>agate_arm64</code>。升级脚本只在存在 <code>darwin/agate</code> 时才复制，干净产物目录中会跳过同步，随后仍显示版本升级完成。此项影响本地更新，未验证远程发布。</p>
+<dl><dt>建议</dt><dd>按目标架构选取实际产物。缺失时显式提示同步失败，将归档成功和本机安装结果分开显示。</dd><dt>回归</dt><dd>在 Intel 与 Apple Silicon 两种架构映射下检查复制源文件名，覆盖产物缺失、旧同名文件和本地版本读回。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 81-84 行">技术契约:81-84</a> <a class="source" href="../../scripts/archive.sh" target="_blank" rel="noopener noreferrer" title="scripts/archive.sh 第 21-24 行">scripts/archive.sh:21-24</a> <a class="source" href="../../scripts/archive.sh" target="_blank" rel="noopener noreferrer" title="scripts/archive.sh 第 21-24 行">scripts/archive.sh:21-24</a> <a class="source" href="../../scripts/bump.sh" target="_blank" rel="noopener noreferrer" title="scripts/bump.sh 第 94-111 行">scripts/bump.sh:94-111</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+</section>
+<section id="bounds" aria-labelledby="t-bounds">
+<div class="heading row"><h2 id="t-bounds">验收与策略边界</h2><span class="hint">原审查 · 3 项</span></div>
+<article id="hg15" aria-labelledby="tt-hg15">
+<div class="tag"><a href="#hg15" class="level p3">15 · 边界</a><span>原生 Hook</span><span class="review-label">待验收</span><span>已有逻辑</span></div>
+<div><h3 id="tt-hg15">Claude 的 NotebookEdit 没有进入结构化编辑检查</h3>
+<p class="why"><strong>复审判断</strong>　Claude 扩展工具未进入初期验收范围。</p><p>Claude 的预工具事件复用通用分类器，后者识别 <code>EditNotebook</code>，但没有覆盖 <code>NotebookEdit</code> 和 <code>notebook_path</code>。在已建立的受控会话中，该类动作可能落入其他工具分支，跳过编辑确认和路径范围检查。适用范围为直接调用或手工挂载，未验证客户端实机。过程计划优先列出 Read、Write、Edit。NotebookEdit 应进入扩大通道前的验收清单，现有证据无法证明已验收宿主发生过越权写入。</p>
+<dl><dt>建议</dt><dd>按宿主定义映射编辑类型与路径参数，识别为编辑后缺少合法路径应明确阻断。保留普通非文件工具当前行为。</dd><dt>回归</dt><dd>使用协议样例检查未确认、已确认范围内、范围外、缺路径和非文件工具五种事件。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 215 行">整改方案:215</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 296 行">整改方案:296</a> <a class="source" href="../../pkg/prompt/claude_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/claude_hook.go 第 78-84 行">pkg/prompt/claude_hook.go:78-84</a> <a class="source" href="../../pkg/prompt/cursor_hook.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/cursor_hook.go 第 525-567 行">pkg/prompt/cursor_hook.go:525-567</a> <a class="source" href="../../pkg/prompt/native_workflow.go" target="_blank" rel="noopener noreferrer" title="pkg/prompt/native_workflow.go 第 481-496 行">pkg/prompt/native_workflow.go:481-496</a> <a class="source" href="../../pkg/agent/native_runtime.go" target="_blank" rel="noopener noreferrer" title="pkg/agent/native_runtime.go 第 43-58 行">pkg/agent/native_runtime.go:43-58</a> <a href="https://code.claude.com/docs/en/tools-reference#notebookedit-tool-behavior" target="_blank" rel="noopener noreferrer">Claude 工具说明</a> <a href="https://code.claude.com/docs/en/agent-sdk/typescript#notebookedit" target="_blank" rel="noopener noreferrer">SDK 参数定义</a><a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg21" aria-labelledby="tt-hg21">
+<div class="tag"><a href="#hg21" class="level p3">21 · 边界</a><span>接力</span><span class="review-label">设计取舍</span><span>设计取舍</span></div>
+<div><h3 id="tt-hg21">工作区快照会把持久化的构建产物变化也计入交接判断</h3>
+<p class="why"><strong>复审判断</strong>　快照有意覆盖依赖和未跟踪输入，需要界定非输入产物。</p><p>任务自检前后会比较工作区摘要。它在索引之外还遍历磁盘，Git 忽略的文件也可能计入。测试若新建或修改 <code>target/report.xml</code> 等持久产物，正常交接和完工都可能被拒。仅时间变化或退出前还原通常不触发。本仓脚本未证实必现，新增框架扩大了适用场景。这是对输入完整性的保守选择。命令提示的是工作区变化，并没有断言源码被改动。</p>
+<dl><dt>建议</dt><dd>优先将输出定向到工程外的隔离目录。确需排除时只声明明确的非输入产物，保留未跟踪源码、依赖和真实链接目标的校验。</dd><dt>回归</dt><dd>让测试分别留下已忽略报告、清理临时文件、修改源码、修改依赖。前两种应允许流转，后两种必须阻断。</dd></dl>
+<div class="sources"><span>依据</span> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:456-459</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 143 行">技术契约:143</a> <a class="source" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 204-247 行">cmd/task.go:204-247</a> <a class="source" href="../../cmd/task.go" target="_blank" rel="noopener noreferrer" title="cmd/task.go 第 356-399 行">cmd/task.go:356-399</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 282-354 行">pkg/relay/relay.go:282-354</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 868-871 行">pkg/relay/relay.go:868-871</a> <a class="source" href="../../pkg/relay/relay.go" target="_blank" rel="noopener noreferrer" title="pkg/relay/relay.go 第 1087-1090 行">pkg/relay/relay.go:1087-1090</a> <a class="jump" href="#index">回索引</a></div></div>
+</article>
+<article id="hg25" aria-labelledby="tt-hg25">
+<div class="tag"><a href="#hg25" class="level p3">25 · 边界</a><span>验证</span><span class="review-label">策略建议</span><span>策略风险</span></div>
+<div><h3 id="tt-hg25">通用 .txt 文档白名单也能命中构建与依赖清单</h3>
+<p class="why"><strong>复审判断</strong>　代码遵守通用后缀白名单，需要评估白名单是否过宽。</p><p>在非严格、非恢复且仅命中文档白名单时，<code>CMakeLists.txt</code>、<code>requirements.txt</code> 等位于普通目录的文件也可触发纯文档分支。它们会改变构建或依赖，跳过动态测试会降低验证覆盖。现有实现与宽泛后缀契约一致，这一项需同步收窄规则。</p>
+<dl><dt>建议</dt><dd>优先排除已知构建清单和依赖文件，或仅将明确文档目录中的通用文本放入快速路径。同步技术契约和用户说明。</dd><dt>回归</dt><dd>在工作区、暂存区和单父提交中，对比两种构建输入、普通说明和混合变更。若收窄规则，前两种应触发动态检查。</dd></dl>
+<div class="sources"><span>依据</span> <a class="ref" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">技术契约:12</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 201 行">规范:201</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 357-360 行">cmd/verify.go:357-360</a> <a class="source" href="../../cmd/verify.go" target="_blank" rel="noopener noreferrer" title="cmd/verify.go 第 676-701 行">cmd/verify.go:676-701</a> <a class="source" href="../../contexts/context.md" target="_blank" rel="noopener noreferrer" title="contexts/context.md 第 12 行">contexts/context.md:12</a> <a href="https://cmake.org/cmake/help/latest/manual/cmake.1.html" target="_blank" rel="noopener noreferrer">CMake 工程入口</a> <a href="https://pip.pypa.io/en/stable/reference/requirements-file-format/" target="_blank" rel="noopener noreferrer">pip 依赖文件</a><a class="jump" href="#index">回索引</a></div></div>
+</article>
+</section>
+<section id="plan" aria-labelledby="t-plan">
+<div class="heading row"><h2 id="t-plan">建议的处理顺序与验收条件</h2></div>
+<p>把当前代码变更与本机存量配置分开处理。前者影响使用下一版的项目，后者决定当前仓库实际受到哪些保护。下面的动作均为建议，本轮没有修改这些文件或执行回归。</p>
+<ol>
+<li><strong>先确认工作区 0.7.1 是否具备合并条件。</strong> 在 <code>cmd/verify.go</code> 分开“未发现入口、清单无效、缺工具链、用例实际失败、测试通过”。日志只保留脱敏后的命令标识。用带失败用例的混合工程、pytest 函数与 .NET 子项目完成回归，同时核验任务命令。对应 <a href="#hg01">01</a>、<a href="#hg02">02</a>、<a href="#hg05">05</a>、<a href="#hg19">19</a>。</li>
+<li><strong>盘清本仓当前生效的规则与脚本。</strong> 比较来源正文、落盘正文、有效 Git Hook 以及本地排除。先给出差异和归属，再由项目维护者决定保留或迁移。验收时要求已跟踪文件保持受保护、旧脚本能被识别、私有配置实际隔离。对应 <a href="#d01">D01</a>、<a href="#d02">D02</a>、<a href="#d07">D07</a>。</li>
+<li><strong>修正共享入口与原生配置的归属判断。</strong> 在分发计划中合并兼容路径，预检不兼容冲突。原生配置按工作树根定位，在实际写入前复核索引和摘要。保留用户事件及其字段，覆盖重复安装、回退、目录链接和 Windows 写入异常。对应 <a href="#hg09">09</a>、<a href="#d04">D04</a>、<a href="#d05">D05</a>、<a href="#hg07">07</a>、<a href="#hg22">22</a>。</li>
+<li><strong>让同一份验收结论贯穿报告和接力。</strong> 先定义综合状态与退出码的关系，再改 <code>pkg/reporter</code>、<code>pkg/relay</code>、<code>cmd/task.go</code> 与报告模板。用有效、过期、采集失败、仅静态、跳验五组凭据检查提示和看板。私有标记应从共享 HTML 全部消失。对应 <a href="#hg03">03</a>、<a href="#hg04">04</a>、<a href="#hg06">06</a>、<a href="#d10">D10</a>、<a href="#d11">D11</a>。</li>
+<li><strong>按真实平台补验收。</strong> 优先重验已有历史记录的 Cursor 和 Antigravity，随后再扩充未经实测的通道。将每个客户端的“有档案、装配、事件到达、写入判定”结果写入同一套验收记录，并同步修订 <code>README.md</code>、<code>docs/DESIGN.md</code>、<code>docs/SPEC.md</code> 与技术契约。</li>
+</ol><p class="callout"><strong>保留现有正确设计。</strong> 明确目标优先、身份冲突停止写入、非文件工具按协议处理、暂存双树和提交快照、依赖输入纳入摘要、交接报告先暂存后发布。修复应集中在这些机制之间如何传递状态，避免以扩大权限或弱化检查消除误报。</p>
+</section><section id="scope" aria-labelledby="t-scope">
+<div class="heading row"><h2 id="t-scope">复审依据、方法和限制</h2></div>
+<table aria-label="证据来源与审查范围"><tbody>
+<tr><th scope="row">代码来源</th><td><code>main@13f43a4b255d701e384eec5ba72f8e256d847ee9</code>。HEAD 为 0.7.0，当前工作区声明 0.7.1。原有 10 个跟踪文件修改共 +1,043 / −70 行，暂存区为空。上版 HTML 为未跟踪文件，本次原位重写，未加入索引。</td></tr>
+<tr><th scope="row">原有改动</th><td><code>MAP.md</code>、<code>contexts/context.md</code>、<code>cmd/{root,task,verify,fixes_test}.go</code>、<code>pkg/config/{config,config_test}.go</code>、<code>pkg/git/{hook,fixes_test}.go</code>。区分当前差异、新功能和既有行为，不将所有存量问题归因于 0.7.1。</td></tr>
+<tr><th scope="row">设计与过程</th><td>从初始 README、关键提交、项目地图和技术契约定位代码。重点复核下列九份文档。历史计划用于确定当时目标，后续明确变更用于解释当前行为，验收只在记录的版本与场景内成立。<div class="refs"><a class="ref" href="../DESIGN.md" target="_blank" rel="noopener noreferrer" title="docs/DESIGN.md 第 3 行">设计:3</a> <a class="ref" href="../SPEC.md" target="_blank" rel="noopener noreferrer" title="docs/SPEC.md 第 3 行">规范:3</a> <span class="ref" title="当时的本地资料，未随文档分发">历次审查:45</span> <span class="ref" title="当时的本地资料，未随文档分发">9 月架构论证:603</span> <span class="ref" title="当时的本地资料，未随文档分发">远程识别方案:56</span> <a class="ref" href="../archive/plans/2026-11-13-windows-host-auto-detection.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-13-windows-host-auto-detection.md 第 78 行">Windows 计划:78</a> <a class="ref" href="../archive/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md" target="_blank" rel="noopener noreferrer" title="docs/superpowers/plans/2026-11-19-harnessgate-init-and-diagnostics-implementation-plan.md 第 22 行">实施计划:22</a> <a class="ref" href="../archive/plans/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-auto-init-and-cursor-remediation-plan-2026-11-19.md 第 121 行">整改方案:121</a> <a class="ref" href="../archive/retrospectives/harnessgate-session-findings-2026-11-19.md" target="_blank" rel="noopener noreferrer" title="docs/harnessgate-session-findings-2026-11-19.md 第 370 行">会话实录:370</a></div></td></tr>
+<tr><th scope="row">审查与只读验证</th><td>使用 Superpowers 并行核对分发与安装、宿主协议、验证与接力。比对规则块摘要、实际 Hook、忽略状态、命令预演与源码。上轮同一基线已用 gofmt 解析 112 个自有 Go 文件，另有两个 PowerShell 脚本做过语法解析。该数字只说明文件范围。</td></tr>
+<tr><th scope="row">证据强度</th><td>“现场核对”源于本机现状，“预演复现”仅证明只读计划的表现，“静态分析”及原审查未特别标注的运行后果属于源码推导。回归栏为后续验证方案。源码链接相对仓库，浏览器可能只打开文件，文字保留行号。离线阅读无需加载外部资源。</td></tr>
+<tr><th scope="row">未覆盖</th><td>没有重新编译本机程序，无法保证与所有未提交源码逐字对应。未运行动态测试、真实写入、实机客户端矩阵、远程 SSH、Git 提交推送、远程 CI 或发布，未逐行审计第三方依赖。没有改动项目代码、配置、Hook、规则和任务看板。本文不作为动态验收凭据。</td></tr>
+</tbody></table>
+</section></main>
+<footer class="foot"><span>HarnessGate 设计与实现复审 · 第 2 版　<time datetime="2026-12-18">2026-12-18</time></span><a href="#top">回到页首</a></footer>
+</body>
+</html>

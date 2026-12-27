@@ -111,7 +111,7 @@ func TestAcquireLockAllowsOnlyOneConcurrentOwner(t *testing.T) {
 func TestStaleTransitionGuardRecovery(t *testing.T) {
 	tmpDir := t.TempDir()
 	guardPath := getLockTransitionPath(tmpDir)
-	if err := os.MkdirAll( tmpDir+"/.ai-memory/locks", 0755); err != nil {
+	if err := os.MkdirAll(tmpDir+"/.ai-memory/locks", 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(guardPath, []byte("stale"), 0600); err != nil {

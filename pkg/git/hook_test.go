@@ -437,4 +437,3 @@ func TestBackupExistingHookCreatesBak(t *testing.T) {
 		t.Errorf("托管钩子重装不应再产生备份文件")
 	}
 }
-

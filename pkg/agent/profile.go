@@ -235,8 +235,8 @@ func Profiles(custom map[string]Profile) (map[Kind]Profile, error) {
 		if !profileName.MatchString(name) || name == "all" {
 			return nil, fmt.Errorf("工具档案名称非法: %q", name)
 		}
-		if _, known := Parse(name); known {
-			return nil, fmt.Errorf("项目档案不能覆写内置工具 %q", name)
+		if builtin, known := Parse(name); known {
+			return nil, fmt.Errorf("项目档案不能覆写内置工具 %q（自定义入口 %q，内置入口 %q）。请核对两份档案，将 [agent.profiles.%s] 改为未占用的名称（如 [agent.profiles.custom-%s]），保留字段、避开内置路径并同步更新 agent.targets；如采用内置档案，请先备份原配置", name, p.Path, result[builtin].Path, name, name)
 		}
 		if !isSupportedFormat(p.Format) || !p.Confirmed || strings.TrimSpace(p.Source) == "" || strings.TrimSpace(p.Version) == "" {
 			return nil, fmt.Errorf("工具档案 %q 需要 format=markdown/frontmatter-md/pointer、confirmed=true、source 和 version；加载结果仍须人工验证", name)

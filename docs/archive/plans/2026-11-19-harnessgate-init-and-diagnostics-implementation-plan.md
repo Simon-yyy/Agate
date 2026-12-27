@@ -1,10 +1,12 @@
+> **已归档方案 · 2026-12-27 归档**　本文保留当时的判断和任务清单。旧命令、验收勾选和行号仅供追溯，个人路径已泛化。请按 [当前手册](../../INDEX.md) 操作，宿主状态见 [兼容性矩阵](../../COMPATIBILITY.md)。
+
 # HarnessGate 初始化与诊断流程实施方案
 
 日期：2026-11-19  
 状态：待实施  
 项目：HarnessGate / Agate  
 基线版本：Git Commit `fe78e72`，本机 PATH `agate v0.5.0`  
-关联复盘报告：[docs/harnessgate-session-findings-2026-11-19.md](../../docs/harnessgate-session-findings-2026-11-19.md)  
+关联复盘报告：[docs/harnessgate-session-findings-2026-11-19.md](../retrospectives/harnessgate-session-findings-2026-11-19.md)\
 关联历史方案：[docs/superpowers/plans/2026-11-13-windows-host-auto-detection.md](2026-11-13-windows-host-auto-detection.md)
 
 ---
@@ -12,7 +14,7 @@
 ## 1. 方案背景与目标
 
 ### 1.1 现状与已确认事实
-在 2026-11-19 的复盘中，基于「灵动岛」初始化实测、Windows 进程采集分析以及 Cursor/Antigravity 实机表现，确认了以下关键事实与缺陷：
+在 2026-11-19 的复盘中，基于「示例项目」初始化实测、Windows 进程采集分析以及 Cursor/Antigravity 实机表现，确认了以下关键事实与缺陷：
 1. **全局规约覆盖内置模板**：`agate init` 优先读取用户家目录规则文件（如 `~/my_skills/SKILL.md`）。因早期个人规约未同步新版三层门禁与诊断状态机制，导致向新旧项目分发时覆盖了二进制内置的新模板，持续注入旧版规约。
 2. **宿主识别存在断点且扩展受限**：Windows 祖先进程采集虽然具备基础能力，但本地进程匹配（如 `Cursor.exe`、`Code.exe`）硬编码在 `collector.go` 中，未覆盖 `Antigravity IDE.exe`；同时缺乏通过配置动态扩充宿主进程特征的机制，新 Agent 无法无缝接入。
 3. **识别失败缺乏操作指引**：当环境证据不足或冲突时，缺少针对当前会话具体候选的明确提示，未引导用户使用 `agate init -t <目标>` 进行手动选择。
@@ -23,7 +25,7 @@
 本实施方案旨在彻底解决上述断点，实现以下工程目标：
 - **目标 A（通用宿主接入）**：将进程匹配规则与规则映射统一沉淀至工具档案（`AgentProfile`），内置与外部工具共用同一匹配与仲裁逻辑，支持新 Agent 零代码编译动态接入。
 - **目标 B（来源透视与智能兜底）**：`agate init` 显式呈现命中的规则物理路径、版本摘要与正文差异；识别未决时提供精确原因分析及一键可复制的 `-t` 兜底命令。
-- **目标 C（存量项目平滑同步）**：刷新存量受管项目（如「灵动岛」），并在真实客户端验证新规约加载与只读免确认行为。
+- **目标 C（存量项目平滑同步）**：刷新存量受管项目（如「示例项目」），并在真实客户端验证新规约加载与只读免确认行为。
 - **目标 D（扩写端到端交付）**：在 Cursor 真实交互中闭环原生 Hook 的编译产物生成与模型读取证据记录。
 - **目标 E（门禁工具边界隔离）**：重构拦截分类，精确放行诊断阶段的只读探查，仅在物理修改发生前核验方案确认授权。
 
@@ -124,7 +126,7 @@ type AgentProfile struct {
 ### 工作包 3 (WP3)：存量项目规约刷新与实际客户端加载验证
 * **负责人/目标**：消灭历史受管项目中的陈旧规约，验证客户端真实加载行为。
 * **具体任务**：
-  - [ ] **Task 3.1**：对「灵动岛」（`E:\Tools\灵动岛`）项目执行 `agate init -t antigravity --no-hook --dry-run`，核实差异预览输出。
+  - [ ] **Task 3.1**：对「示例项目」（`.\example-project`）项目执行 `agate init -t antigravity --no-hook --dry-run`，核实差异预览输出。
   - [ ] **Task 3.2**：正式执行覆盖更新，确认 `.gemini/GEMINI.md` 的受管区块更新为现行规约，且 `agate:rules-sha256` 匹配新版。
   - [ ] **Task 3.3**：在真实 Antigravity 新会话中提交一条只读排查类指令（如“分析下某模块的逻辑”），核对模型输出：确认首部正确输出四项指令解码，且在给完分析后**不强制提示“请确认执行”**。
 
@@ -162,7 +164,7 @@ gantt
     规则加载与来源信息改造 (Task 2.1)    :b1, after a2, 1d
     Init 日志与兜底指引 (Task 2.2-2.4) :b2, after b1, 1d
     section WP3 存量项目同步
-    灵动岛刷新与会话验证 (Task 3.1-3.3) :c1, after b2, 1d
+    示例项目刷新与会话验证 (Task 3.1-3.3) :c1, after b2, 1d
     section WP4 Cursor Hook 闭环
     Hook 逻辑加固与规则绑定 (Task 4.1-4.3):d1, after a3, 1d
     真实会话端到端验收 (Task 4.4)      :d2, after d1, 1d

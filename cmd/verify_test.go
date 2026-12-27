@@ -673,5 +673,3 @@ func TestVerifyPureDocsFastPathAndStaticOnly(t *testing.T) {
 		t.Fatalf("--static-only --skip-guard 必须返回 UsageError，实际 err=%v", err)
 	}
 }
-
-

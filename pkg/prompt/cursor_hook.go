@@ -54,9 +54,10 @@ func (a *CursorAdapter) Decode(eventName string, payload []byte) (NativeEvent, e
 	}
 
 	event := NativeEvent{
-		SessionID: body.ConversationID,
-		TurnID:    firstText(body.GenerationID, body.RequestID),
-		EventID:   firstText(body.RequestID, body.GenerationID),
+		ClaimedRoots: body.WorkspaceRoots,
+		SessionID:    body.ConversationID,
+		TurnID:       firstText(body.GenerationID, body.RequestID),
+		EventID:      firstText(body.RequestID, body.GenerationID),
 	}
 
 	switch eventName {
@@ -163,6 +164,7 @@ func extractShellCommand(input map[string]any) string {
 }
 
 type cursorEventBody struct {
+	WorkspaceRoots []string       `json:"workspace_roots"`
 	Prompt         string         `json:"prompt"`
 	UserPrompt     string         `json:"user_prompt"`
 	Message        string         `json:"message"`
@@ -192,11 +194,14 @@ func HandleCursorEvent(opts CursorEventOptions) (CursorEventResult, error) {
 		return denied(opts.Event, "无效载荷"), fmt.Errorf("无效载荷")
 	}
 
-	workspace, err := filepath.Abs(firstText(opts.WorkDir, opts.RootDir, "."))
+	workspace, workDir, err := nativeDirectories(opts.WorkDir, opts.RootDir, opts.RecordDir)
 	if err != nil {
 		return denied(opts.Event, "无法确定工作区"), err
 	}
-	recordDir, dirErr := runtimeRecordDir(firstText(opts.RootDir, workspace), opts.RecordDir)
+	if claimedRootsConflict(workspace, body.WorkspaceRoots) {
+		return denied(opts.Event, "声明工作区与当前根目录冲突"), fmt.Errorf("工作区冲突")
+	}
+	recordDir, dirErr := runtimeRecordDir(workspace, opts.RecordDir)
 	instruction := ""
 	if opts.Event == "beforeSubmitPrompt" {
 		instruction = firstText(body.Prompt, body.UserPrompt, body.Message, body.Instruction, body.Content, body.Text)
@@ -225,7 +230,7 @@ func HandleCursorEvent(opts CursorEventOptions) (CursorEventResult, error) {
 			}
 		}
 
-		compiled, err := CompilePrompt(CompileOptions{RootDir: firstText(opts.RootDir, workspace), Instruction: instruction, HookMode: true})
+		compiled, err := CompilePrompt(CompileOptions{RootDir: workspace, Instruction: instruction, HookMode: true})
 		state := RequestState{
 			RequestID:       requestID,
 			InstructionHash: hashText(instruction),
@@ -295,7 +300,7 @@ func HandleCursorEvent(opts CursorEventOptions) (CursorEventResult, error) {
 				return denied(opts.Event, "当前文件确认只适用于原生文件编辑工具"), nil
 			}
 			targetFile := extractTargetFile(body)
-			if !isFileInConfirmedScope(targetFile, state.ConfirmedFiles, workspace) {
+			if !isFileInConfirmedScope(nativeTarget(workDir, targetFile), state.ConfirmedFiles, workspace) {
 				result := denied(opts.Event, fmt.Sprintf("目标文件 %q 超出已确认方案范围 %v，请重新出 Plan 申请授权", targetFile, state.ConfirmedFiles))
 				result.State = state
 				return result, nil
@@ -372,39 +377,11 @@ func applyCursorApproval(dir, conversation, workspace string, state *RequestStat
 }
 
 func parseCursorPlan(response, workspace string) *pendingPlan {
-	const opening = "\n```agate-plan\n"
-	text := "\n" + strings.ReplaceAll(response, "\r\n", "\n")
-	if strings.Count(text, opening) != 1 {
+	candidate := ParseNativePlan(response, workspace)
+	if candidate == nil {
 		return nil
 	}
-	_, block, _ := strings.Cut(text, opening)
-	body, rest, closed := strings.Cut(block+"\n", "\n```\n")
-	if !closed || !strings.Contains(rest, "执行") {
-		return nil
-	}
-	var plan pendingPlan
-	decoder := json.NewDecoder(strings.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if !json.Valid([]byte(body)) || decoder.Decode(&plan) != nil || len(plan.Files) == 0 ||
-		(plan.Diagnosis != DiagnosisConfirmed && plan.Diagnosis != DiagnosisNotApplicable) {
-		return nil
-	}
-	if plan.Diagnosis == DiagnosisConfirmed {
-		if err := ValidateDiagnosisOutput(response, plan.Diagnosis); err != nil {
-			return nil
-		}
-		plan.Summary, _, _ = strings.Cut(response, strings.TrimPrefix(opening, "\n"))
-	}
-	for i, file := range plan.Files {
-		clean := filepath.Clean(filepath.FromSlash(file))
-		if strings.TrimSpace(file) != file || clean == "." || !filepath.IsLocal(clean) ||
-			!isFileInConfirmedScope(clean, []string{clean}, workspace) {
-			return nil
-		}
-		plan.Files[i] = filepath.ToSlash(clean)
-	}
-	plan.ResponseHash = hashText(response)
-	return &plan
+	return &pendingPlan{ResponseHash: hashText(response), Diagnosis: candidate.Diagnosis, Files: candidate.Files, Summary: candidate.PlanSummary}
 }
 
 func resolveEventRequestID(recordDir string, body cursorEventBody, instruction, workspace string, dirErr error) string {
@@ -475,51 +452,7 @@ func extractTargetFile(body cursorEventBody) string {
 }
 
 func isFileInConfirmedScope(target string, confirmedFiles []string, workDir string) bool {
-	if strings.TrimSpace(target) == "" || strings.TrimSpace(workDir) == "" {
-		return false
-	}
-	root, err := filepath.Abs(workDir)
-	if err != nil {
-		return false
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(root, target)
-	}
-	normTarget, err := filepath.Abs(target)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(root, normTarget)
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
-		return false
-	}
-	current := root
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-		if current == normTarget && !info.Mode().IsRegular() {
-			return false
-		}
-	}
-	for _, cf := range confirmedFiles {
-		if strings.TrimSpace(cf) == "" {
-			continue
-		}
-		if !filepath.IsAbs(cf) {
-			cf = filepath.Join(root, cf)
-		}
-		confirmed, err := filepath.Abs(cf)
-		if err == nil && (normTarget == confirmed || (runtime.GOOS == "windows" && strings.EqualFold(normTarget, confirmed))) {
-			return true
-		}
-	}
-	return false
+	return IsTargetInConfirmedScope(target, confirmedFiles, workDir)
 }
 
 func isNativeFileWrite(name string) bool {

@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	version = "0.7.0"
+	version = "0.8.0"
 )
 
 // UsageError 标识命令行参数解析或用法错误（SPEC 要求退出码 2）

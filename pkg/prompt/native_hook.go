@@ -29,22 +29,26 @@ const (
 
 // NativeEvent 是多宿主原生事件的统一内部表示。
 type NativeEvent struct {
-	Kind         NativeEventKind `json:"kind"`
-	SessionID    string          `json:"session_id"`
-	TurnID       string          `json:"turn_id"`
-	EventID      string          `json:"event_id"`
-	ToolUseID    string          `json:"tool_use_id"`
-	ClaimedRoots []string        `json:"claimed_roots"`
-	Action       NativeAction    `json:"action"`
-	Targets      []string        `json:"targets"`
-	Command      string          `json:"command"`
-	Text         string          `json:"text"`
-	UserInput    string          `json:"user_input,omitempty"`
-	StepIndex    int             `json:"step_index,omitempty"`
-	HasStepBound bool            `json:"has_step_bound,omitempty"`
-	ParseError   string          `json:"parse_error,omitempty"`
-	TrustedUser  bool            `json:"trusted_user"`
-	Success      bool            `json:"success"`
+	Kind           NativeEventKind `json:"kind"`
+	SessionID      string          `json:"session_id"`
+	TurnID         string          `json:"turn_id"`
+	EventID        string          `json:"event_id"`
+	ToolUseID      string          `json:"tool_use_id"`
+	ClaimedRoots   []string        `json:"claimed_roots"`
+	ClaimedCWD     string          `json:"claimed_cwd,omitempty"`
+	Action         NativeAction    `json:"action"`
+	Targets        []string        `json:"targets"`
+	Command        string          `json:"command"`
+	Text           string          `json:"text"`
+	UserInput      string          `json:"user_input,omitempty"`
+	StepIndex      int             `json:"step_index,omitempty"`
+	HasStepBound   bool            `json:"has_step_bound,omitempty"`
+	TranscriptID   string          `json:"transcript_id,omitempty"`
+	UserStep       int             `json:"user_step,omitempty"`
+	FromTranscript bool            `json:"from_transcript,omitempty"`
+	ParseError     string          `json:"parse_error,omitempty"`
+	TrustedUser    bool            `json:"trusted_user"`
+	Success        bool            `json:"success"`
 }
 
 // NativeDecision 是 Agate 对原生事件的统一判定结果。

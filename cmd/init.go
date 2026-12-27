@@ -48,17 +48,15 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			if err != nil {
 				return fmt.Errorf("获取当前工作目录失败: %w", err)
 			}
-			pwd := origPwd
-			if repoRoot, err := git.GetRepoRoot(pwd); err == nil && repoRoot != "" {
-				pwd = repoRoot
-			}
-			if physPwd, physErr := git.ResolvePhysicalDir(pwd); physErr == nil && physPwd != "" {
-				pwd = physPwd
+			pwd, err := resolveProjectRoot()
+			if err != nil {
+				return err
 			}
 			if pwd != origPwd {
-				if err := os.Chdir(pwd); err == nil {
-					defer func() { _ = os.Chdir(origPwd) }()
+				if err := os.Chdir(pwd); err != nil {
+					return fmt.Errorf("切换至项目根目录失败: %w", err)
 				}
+				defer func() { _ = os.Chdir(origPwd) }()
 			}
 			cfg, configPath, err := config.LoadWithGlobal(pwd)
 			if err != nil {
@@ -144,6 +142,9 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			}
 			for _, file := range plan.Inventory() {
 				cmd.Printf("[现有入口] %s (Git 跟踪=%t，受管=%t，客户端加载=未知)\n", file.Path, file.Tracked, file.Managed)
+				if file.Managed {
+					cmd.Printf("  来源摘要=%s，正文实测=%s，完整性已核对通过=%t\n", file.Digest, file.BodyDigest, file.BodyValid)
+				}
 			}
 			for _, diagnostic := range plan.Diagnostics() {
 				cmd.Printf("[!] %s\n", diagnostic)
@@ -152,7 +153,7 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			if plan.HasConflicts() {
 				hasTrackedConflict := false
 				for _, entry := range plan.Entries() {
-					if entry.Action == "conflict" && entry.Tracked {
+					if entry.Action == "conflict" && entry.Tracked && strings.Contains(entry.Note, "--allow-tracked") {
 						hasTrackedConflict = true
 						break
 					}
@@ -189,11 +190,20 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 					}
 					continue
 				}
+				if hp.Unchanged {
+					cmd.Printf("[原生 Hook 保留] %s 配置已一致，未改写文件或备份\n", hp.Target)
+				}
+				if hp.Reason != "" {
+					cmd.Printf("[原生 Hook 说明] %s: %s\n", hp.Target, hp.Reason)
+				}
 				hookPlans = append(hookPlans, hp)
 			}
 
 			if dryRun {
 				for _, hp := range hookPlans {
+					if hp.Unchanged {
+						continue
+					}
 					cmd.Printf("[原生 Hook 预览] 将为 %s 合并写入配置文件: %s\n", hp.Target, hp.Path)
 				}
 				if !noGit {
@@ -217,6 +227,9 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			for _, hp := range hookPlans {
 				if err := adapter.ExecuteNativeHookPlan(hp); err != nil {
 					return fmt.Errorf("规则已写入，原生 Hook 未写入: %w", err)
+				}
+				if hp.Unchanged {
+					continue
 				}
 				cmd.Printf("[+] 已合并装配 %s 原生 Hook -> %s\n", hp.Target, hp.Path)
 			}
@@ -252,6 +265,13 @@ func newInitCommandWithInspector(inspector agentinfo.ProcessInspector) *cobra.Co
 			}
 			if git.IsGitRepo() {
 				extraItems := append([]string(nil), git.DefaultExcludedItems...)
+				for _, hp := range hookPlans {
+					if hp.CreatesBackup() {
+						if rel, err := filepath.Rel(pwd, hp.BackupPath); err == nil {
+							extraItems = append(extraItems, filepath.ToSlash(rel))
+						}
+					}
+				}
 				if _, err := os.Stat(filepath.Join(pwd, filepath.FromSlash(config.LocalFileName))); err == nil {
 					extraItems = append(extraItems, config.LocalFileName)
 				}

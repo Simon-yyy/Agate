@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"agate/pkg/git"
+	"agate/pkg/harness"
 	"agate/pkg/relay"
 )
 
@@ -470,7 +471,20 @@ func isCommonSourceExtension(ext string) bool {
 // extractMapExcerpts 针对命中的模块切出 MAP.md 的内容段
 func extractMapExcerpts(root string, mods []string, fallbackDirty []string) []string {
 	mapPath := filepath.Join(root, "MAP.md")
+	if harness.CheckProjectPath(root, mapPath) != nil {
+		return nil
+	}
 	content, err := os.ReadFile(mapPath)
+	if os.IsNotExist(err) {
+		legacyPath := filepath.Join(root, "AGENTS.md")
+		if harness.CheckProjectPath(root, legacyPath) != nil {
+			return nil
+		}
+		content, err = os.ReadFile(legacyPath)
+		if err != nil || !harness.IsLegacyMap(content) {
+			return nil
+		}
+	}
 	if err != nil {
 		return nil
 	}

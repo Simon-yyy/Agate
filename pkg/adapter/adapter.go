@@ -217,15 +217,32 @@ func loadGlobalRulesFrom(homeDir string) ([]byte, string, error) {
 	}
 
 	for _, p := range candidatePaths {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			content, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return nil, p, fmt.Errorf("发现全局规约文件 [%s] 但读取失败: %w", p, readErr)
-			}
-			return content, p, nil
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, p, fmt.Errorf("检查全局规约 [%s] 失败: %w", p, err)
 		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, p, fmt.Errorf("检查全局规约 [%s] 失败: %w", p, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, p, fmt.Errorf("全局规约 [%s] 不是普通文件", p)
+		}
+		content, err := os.ReadFile(p)
+		if err != nil {
+			return nil, p, fmt.Errorf("发现全局规约文件 [%s] 但读取失败: %w", p, err)
+		}
+		if emptyRules(content) {
+			return nil, p, fmt.Errorf("全局规约 [%s] 正文为空，请补充正文或移走该文件后重试", p)
+		}
+		return content, p, nil
 	}
 	return nil, "", nil
+}
+
+func emptyRules(content []byte) bool {
+	return strings.TrimSpace(strings.TrimPrefix(string(content), "\ufeff")) == ""
 }
 
 // CheckDeprecatedRulePatterns 检查规约内容中是否残留了老版本废弃标识

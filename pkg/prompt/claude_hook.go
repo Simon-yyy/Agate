@@ -20,6 +20,8 @@ func init() {
 type claudeEventBody struct {
 	SessionID      string
 	TurnID         string
+	EventID        string
+	WorkDir        string
 	Prompt         string
 	Response       string
 	TranscriptPath string
@@ -39,6 +41,8 @@ func decodeClaudeBody(payload []byte) (claudeEventBody, error) {
 	body := claudeEventBody{
 		SessionID:      firstMapString(raw, "session_id", "sessionId"),
 		TurnID:         firstMapString(raw, "turn_id", "turnId"),
+		EventID:        firstMapString(raw, "event_id", "eventId"),
+		WorkDir:        firstMapString(raw, "cwd"),
 		Prompt:         firstMapString(raw, "prompt", "user_prompt"),
 		Response:       firstMapString(raw, "response", "last_assistant_message"),
 		TranscriptPath: firstMapString(raw, "transcript_path", "transcriptPath"),
@@ -61,23 +65,39 @@ func (a *ClaudeAdapter) Decode(eventName string, payload []byte) (NativeEvent, e
 		SessionID: body.SessionID,
 		TurnID:    body.TurnID,
 	}
+	event.ClaimedCWD = body.WorkDir
+	if body.TranscriptPath != "" {
+		event.TranscriptID = hashText(filepath.Clean(body.TranscriptPath))
+	}
 
 	switch eventName {
 	case "UserPromptSubmit":
 		event.Kind = NativeEventSubmit
+		event.EventID = body.EventID
 		event.Text = body.Prompt
 		event.TrustedUser = strings.TrimSpace(body.Prompt) != ""
 		if strings.TrimSpace(event.Text) == "" {
 			return event, fmt.Errorf("缺少自然语言指令")
 		}
-		if stepCount, _, _, ok := scanClaudeTranscript(body.TranscriptPath); ok {
-			event.StepIndex = stepCount
+		if meta, _, _, ok := scanClaudeTranscriptDetails(body.TranscriptPath); ok {
+			event.StepIndex = meta.totalLines
 			event.HasStepBound = true
+			if meta.userText == event.Text {
+				event.UserStep = meta.userLine
+			}
 		}
 
 	case "PreToolUse":
 		event.Kind = NativeEventBeforeTool
-		// 官方工具：Read / Edit / Write
+		if strings.EqualFold(body.ToolName, "NotebookEdit") {
+			event.Action = NativeActionEdit
+			if path, ok := body.ToolInput["notebook_path"].(string); ok && strings.TrimSpace(path) != "" {
+				event.Targets = []string{path}
+			} else {
+				event.ParseError = "NotebookEdit 缺少有效的 notebook_path"
+			}
+			break
+		}
 		action, targets, command := classifyToolAction(body.ToolName, body.ToolInput)
 		event.Action = action
 		event.Command = command
@@ -98,19 +118,19 @@ func (a *ClaudeAdapter) Decode(eventName string, payload []byte) (NativeEvent, e
 
 	case "Stop":
 		event.Kind = NativeEventResponseCompleted
-		event.Text = body.Response
-		if _, userText, assistantText, assistantLine, ok := scanClaudeTranscriptStop(body.TranscriptPath); ok {
-			if userText != "" {
-				event.UserInput = userText
-			}
-			if assistantLine > 0 {
-				event.StepIndex = assistantLine
-				event.HasStepBound = true
-			}
-			if strings.TrimSpace(event.Text) == "" && assistantText != "" {
-				event.Text = assistantText
-			}
+		// 有轮次标识的直接回复独立归属；无标识时严禁借用另一条回复的行号。
+		if body.TurnID != "" && body.Response != "" && body.TranscriptPath == "" {
+			event.Text = body.Response
+			break
 		}
+		meta, text, line, ok := scanClaudeTranscriptDetails(body.TranscriptPath)
+		if !ok || meta.userLine == 0 || line <= meta.userLine || (body.Response != "" && body.Response != text) {
+			event.ParseError = "Claude 回复与对话记录无法关联，忽略候选方案"
+			break
+		}
+		event.Text, event.UserInput = text, meta.userText
+		event.StepIndex, event.UserStep = line, meta.userLine
+		event.HasStepBound, event.FromTranscript = true, true
 
 	default:
 		return NativeEvent{}, fmt.Errorf("%w: 宿主 claude 不支持事件 %q", ErrUnsupportedHookTarget, eventName)
@@ -162,6 +182,7 @@ func (a *ClaudeAdapter) Encode(eventName string, decision NativeDecision) (stdou
 
 	case "Stop":
 		stdout = []byte("{}")
+		stderr = decision.Reason
 
 	default:
 		stdout = []byte("{}")
@@ -236,6 +257,7 @@ func scanClaudeTranscriptStop(path string) (totalLines int, userText string, ass
 type claudeTranscriptMeta struct {
 	totalLines int
 	userText   string
+	userLine   int
 }
 
 func scanClaudeTranscriptDetails(path string) (claudeTranscriptMeta, string, int, bool) {
@@ -265,7 +287,7 @@ func scanClaudeTranscriptDetails(path string) (claudeTranscriptMeta, string, int
 		totalLines++
 		var entry map[string]any
 		if json.Unmarshal(raw, &entry) != nil {
-			continue
+			return claudeTranscriptMeta{}, "", 0, false
 		}
 		role := strings.ToLower(firstMapString(entry, "type", "role"))
 		if role == "" {
@@ -292,12 +314,14 @@ func scanClaudeTranscriptDetails(path string) (claudeTranscriptMeta, string, int
 	if scanner.Err() != nil {
 		return claudeTranscriptMeta{}, "", 0, false
 	}
-	return claudeTranscriptMeta{totalLines: totalLines, userText: lastUserText}, lastAssistantText, lastAssistantLine, true
+	return claudeTranscriptMeta{totalLines: totalLines, userText: lastUserText, userLine: lastUserLine}, lastAssistantText, lastAssistantLine, true
 }
 
 func extractClaudeTranscriptText(entry map[string]any) string {
-	if s := firstMapString(entry, "text", "content", "prompt", "response"); s != "" {
-		return s
+	for _, key := range []string{"text", "content", "prompt", "response"} {
+		if s, ok := entry[key].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
 	}
 	if msgObj := firstMapObject(entry, "message"); msgObj != nil {
 		if s := firstMapString(msgObj, "text"); s != "" {
@@ -310,7 +334,10 @@ func extractClaudeTranscriptText(entry map[string]any) string {
 			var parts []string
 			for _, item := range content {
 				if m, ok := item.(map[string]any); ok {
-					if t := firstMapString(m, "text", "content"); t != "" {
+					if kind := firstMapString(m, "type"); kind != "" && kind != "text" {
+						continue
+					}
+					if t, ok := m["text"].(string); ok && t != "" {
 						parts = append(parts, t)
 					}
 				}

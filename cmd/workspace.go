@@ -226,10 +226,16 @@ var workspaceOpenCmd = &cobra.Command{
 		if len(args) != 1 {
 			return &UsageError{Err: fmt.Errorf("workspace open 需要且仅需要 1 个 <target> 参数")}
 		}
+		if _, err := workspace.OpenTarget(args[0]); err != nil {
+			return &UsageError{Err: err}
+		}
 		return nil
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		target := workspace.NormalizeTarget(args[0])
+		target, err := workspace.OpenTarget(args[0])
+		if err != nil {
+			return &UsageError{Err: err}
+		}
 		workDir, _, profiles, err := resolveWorkspaceContext(cmd)
 		if err != nil {
 			return err
@@ -239,26 +245,24 @@ var workspaceOpenCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		if len(plan.Views) == 0 || !plan.Views[0].Supported {
-			reason := fmt.Sprintf("[%s] 不支持 GUI .code-workspace 独立视图", target)
-			if len(plan.Views) > 0 && plan.Views[0].Reason != "" {
-				reason = plan.Views[0].Reason
-			}
-			return fmt.Errorf("无法打开独立视图窗口: %s", reason)
+		if len(plan.Views) != 1 || !plan.Views[0].Supported || plan.Views[0].Target != target {
+			return fmt.Errorf("无法确定唯一工作区视图 %q", target)
 		}
-
-		written, err := workspace.ApplyViewPlan(plan)
+		wsFile := plan.Views[0].WorkspacePath
+		openExec, err := workspace.BuildOpenCommand(runtime.GOOS, target, wsFile)
 		if err != nil {
 			return err
 		}
-		wsFile := written[0]
-		openExec, err := workspace.BuildOpenCommand(runtime.GOOS, target, wsFile)
-		if err != nil {
+		if openExec.Err != nil {
+			return fmt.Errorf("客户端 [%s] 不可用，未生成视图: %w", target, openExec.Err)
+		}
+		if _, err := workspace.ApplyViewPlan(plan); err != nil {
 			return err
 		}
 		if err := openExec.Start(); err != nil {
 			return fmt.Errorf("启动 [%s] 客户端失败 (%v)，请手动打开工作区文件: %s", target, err, wsFile)
 		}
+		go func() { _ = openExec.Wait() }()
 		cmd.Printf("\033[92m[✓] 已为 [%s] 启动独立视图窗口: %s\033[0m\n", target, wsFile)
 		return nil
 	},

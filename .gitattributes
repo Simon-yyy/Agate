@@ -1,0 +1,10 @@
+# 脚本的换行由解释器决定，不依赖开发机的 core.autocrlf。
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.ps1 text eol=lf
+
+# 保持 gofmt 输入和 go:embed 嵌入的文本在各平台一致。
+*.go text eol=lf
+/internal/templates/*.tpl text eol=lf
+/internal/templates/SKILL.md text eol=lf
+/.go-version text eol=lf

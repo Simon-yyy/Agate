@@ -95,14 +95,14 @@ func TestUpdateDiagnosisStateEnforcesEvidence(t *testing.T) {
 	dir := t.TempDir()
 	id := RecordID("conv", "gen", "D:/work")
 	state := RequestState{
-		RequestID:       id,
-		InstructionHash: hashText("修复采集"),
-		WorkspaceID:     hashText("D:/work"),
-		RuleVersion:     RuleVersion,
-		CompileStatus:   "compiled",
-		DeliveryMode:    "observed_read",
+		RequestID:        id,
+		InstructionHash:  hashText("修复采集"),
+		WorkspaceID:      hashText("D:/work"),
+		RuleVersion:      RuleVersion,
+		CompileStatus:    "compiled",
+		DeliveryMode:     "observed_read",
 		DeliveryEvidence: "read:" + id + ".context.md",
-		Diagnosis:       DiagnosisUndiagnosed,
+		Diagnosis:        DiagnosisUndiagnosed,
 	}
 	if err := SaveRequestState(dir, state); err != nil {
 		t.Fatal(err)

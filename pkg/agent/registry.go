@@ -50,6 +50,15 @@ var specs = []spec{
 	{kind: GeminiCLI, aliases: []string{"gemini-cli"}, envKeys: []string{"GEMINI_CLI"}, termPrograms: []string{"gemini-cli"}},
 }
 
+// RunnerEnvKeys 返回与执行者探测共用的内置环境指纹，不包含编辑器进程或终端提示。
+func RunnerEnvKeys() []string {
+	var keys []string
+	for _, item := range specs {
+		keys = append(keys, item.envKeys...)
+	}
+	return keys
+}
+
 // Parse 将用户输入解析为标准 Agent 类型。
 func Parse(name string) (Kind, bool) {
 	clean := strings.ToLower(strings.TrimSpace(name))

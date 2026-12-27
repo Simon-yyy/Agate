@@ -1,6 +1,7 @@
 package git
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -753,5 +754,138 @@ func TestG03UninstallDoesNotOverwriteUserUpdatedHookWithOldBackup(t *testing.T) 
 	}
 	if string(gotBak) != string(v1Hook) {
 		t.Fatalf("保留的早期备份内容被破坏: got=%q want=%q", gotBak, v1Hook)
+	}
+}
+
+func TestHookReinstallRefreshesStaleGlobalHooksPath(t *testing.T) {
+	// 场景 1：仅存在全局 core.hooksPath 时首次安装，撤销全局配置后不卸载直接重装，应刷新元数据与代理并去除过期链式引用
+	dir := setupIsolatedGitRepo(t)
+	origWd, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(origWd)
+
+	globalHooksDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(globalHooksDir, "pre-commit"), []byte("#!/usr/bin/env bash\nagent-verify\n"), 0755)
+	_ = os.WriteFile(filepath.Join(globalHooksDir, "commit-msg"), []byte("#!/usr/bin/env bash\necho global-commit-msg\n"), 0755)
+
+	if out, err := exec.Command("git", "config", "--global", "core.hooksPath", globalHooksDir).CombinedOutput(); err != nil {
+		t.Fatalf("设置全局 core.hooksPath 失败: %v (%s)", err, out)
+	}
+
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("首次 InstallHooks 失败: %v", err)
+	}
+
+	customHooksDir := filepath.Join(dir, ".git", "custom-hooks")
+	globalSlash := filepath.ToSlash(globalHooksDir)
+	preCommit1, err := os.ReadFile(filepath.Join(customHooksDir, "pre-commit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prePush1, err := os.ReadFile(filepath.Join(customHooksDir, "pre-push"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(preCommit1), globalSlash) || !strings.Contains(string(prePush1), globalSlash) {
+		t.Fatalf("首次安装应链式引用全局钩子目录 %s", globalSlash)
+	}
+	commitMsgProxy, err := os.ReadFile(filepath.Join(customHooksDir, "commit-msg"))
+	if err != nil || !strings.Contains(string(commitMsgProxy), agateHookProxyMarker) {
+		t.Fatalf("首次安装应生成 commit-msg 代理脚本: err=%v content=%s", err, commitMsgProxy)
+	}
+
+	// 在 custom-hooks 中写入用户自定义脚本，重装刷新代理时必须保留
+	userPostCheckout := []byte("#!/usr/bin/env bash\necho user-post-checkout\n")
+	if err := os.WriteFile(filepath.Join(customHooksDir, "post-checkout"), userPostCheckout, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 取消全局 core.hooksPath 后，不调用 UninstallHooks，直接重装 InstallHooks
+	if out, err := exec.Command("git", "config", "--global", "--unset", "core.hooksPath").CombinedOutput(); err != nil {
+		t.Fatalf("取消全局 core.hooksPath 失败: %v (%s)", err, out)
+	}
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("重装 InstallHooks 失败: %v", err)
+	}
+
+	preCommit2, err := os.ReadFile(filepath.Join(customHooksDir, "pre-commit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prePush2, err := os.ReadFile(filepath.Join(customHooksDir, "pre-push"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(preCommit2), globalSlash) {
+		t.Fatalf("重装后 pre-commit 不应仍链式引用已取消的全局目录 %s:\n%s", globalSlash, preCommit2)
+	}
+	if strings.Contains(string(prePush2), globalSlash) {
+		t.Fatalf("重装后 pre-push 不应仍链式引用已取消的全局目录 %s:\n%s", globalSlash, prePush2)
+	}
+	if _, err := os.Stat(filepath.Join(customHooksDir, "commit-msg")); !os.IsNotExist(err) {
+		t.Fatalf("重装后过期代理脚本 commit-msg 应已被清理，实际 err=%v", err)
+	}
+	gotUserHook, err := os.ReadFile(filepath.Join(customHooksDir, "post-checkout"))
+	if err != nil || string(gotUserHook) != string(userPostCheckout) {
+		t.Fatalf("重装不得误删用户自定义钩子 post-checkout: err=%v got=%q", err, gotUserHook)
+	}
+
+	metaBytes, err := os.ReadFile(filepath.Join(customHooksDir, hooksMetaFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta hooksInstallMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.HadLocalConfig {
+		t.Fatalf("预期 had_local_config 为 false，实际为 true: %+v", meta)
+	}
+	expectedDefaultHooks := filepath.Join(dir, ".git", "hooks")
+	if !samePhysicalPath(meta.OrigEffective, expectedDefaultHooks) {
+		t.Fatalf("预期 orig_effective_dir 刷新为 %s，实际 %q", expectedDefaultHooks, meta.OrigEffective)
+	}
+
+	// 场景 2：已有本地第三方 core.hooksPath (HadLocalConfig == true) 时，取消全局配置再重装不得破坏本地链式与卸载还原
+	dir2 := setupIsolatedGitRepo(t)
+	_ = os.Chdir(dir2)
+
+	localThirdPartyDir := filepath.Join(dir2, "local-third-party-hooks")
+	if err := os.MkdirAll(localThirdPartyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(localThirdPartyDir, "pre-commit"), []byte("#!/usr/bin/env bash\necho local-third-party\n"), 0755)
+	if out, err := exec.Command("git", "config", "--local", "core.hooksPath", localThirdPartyDir).CombinedOutput(); err != nil {
+		t.Fatalf("设置本地 core.hooksPath 失败: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "config", "--global", "core.hooksPath", globalHooksDir).CombinedOutput(); err != nil {
+		t.Fatalf("设置全局 core.hooksPath 失败: %v (%s)", err, out)
+	}
+
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("场景 2 首次 InstallHooks 失败: %v", err)
+	}
+	if out, err := exec.Command("git", "config", "--global", "--unset", "core.hooksPath").CombinedOutput(); err != nil {
+		t.Fatalf("场景 2 取消全局 core.hooksPath 失败: %v (%s)", err, out)
+	}
+	if err := InstallHooks(); err != nil {
+		t.Fatalf("场景 2 重装 InstallHooks 失败: %v", err)
+	}
+
+	localSlash := filepath.ToSlash(localThirdPartyDir)
+	preCommitLocal, err := os.ReadFile(filepath.Join(dir2, ".git", "custom-hooks", "pre-commit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(preCommitLocal), localSlash+"/pre-commit") {
+		t.Fatalf("重装后仍应保留本地第三方钩子链式调用 %s/pre-commit:\n%s", localSlash, preCommitLocal)
+	}
+
+	if err := UninstallHooks(); err != nil {
+		t.Fatalf("场景 2 UninstallHooks 失败: %v", err)
+	}
+	restoredVal, present, err := resolveGitConfigValue(dir2, true, "core.hooksPath")
+	if err != nil || !present || restoredVal != localThirdPartyDir {
+		t.Fatalf("场景 2 卸载后应还原本地 core.hooksPath=%q，实际 err=%v present=%v val=%q", localThirdPartyDir, err, present, restoredVal)
 	}
 }

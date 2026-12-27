@@ -8,32 +8,71 @@ on:
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+
 jobs:
-  verify:
-    name: agate / Verify
+  test:
+    name: agate / Go (${{ matrix.profile }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: minimum
+            version: '1.21.13'
+          - profile: release
+            version_file: .go-version
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: '1.21'
+          go-version: ${{ matrix.version }}
+          go-version-file: ${{ matrix.version_file }}
           cache: true
+      - name: Check Go toolchain
+        env:
+          EXPECTED_GO: ${{ matrix.version }}
+        run: |
+          go version
+          test "$(go env GOVERSION)" = "go${EXPECTED_GO:-$(cat .go-version)}"
+      - name: Vet
+        run: go vet -mod=vendor ./...
       - name: Build Agate
         run: go build -mod=vendor -o agate ./main.go
       - name: Run Agate verification
         env:
+          GOFLAGS: -count=1
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./agate ci verify
+      - name: Check GoReleaser configuration
+        if: matrix.profile == 'release'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: latest
+          args: check
       - name: Upload Agate report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agate-review
-          path: .ai-memory/reviews/*.html
+          name: agate-review-${{ matrix.profile }}
+          path: .ai-memory/reviews/review-*.html
+          include-hidden-files: true
           if-no-files-found: ignore
+
+  # 保留分支保护使用的检查名称，任一版本失败或取消都不能放行。
+  verify:
+    name: agate / Verify
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both Go versions
+        run: test "${{ needs.test.result }}" = "success"
